@@ -4,7 +4,7 @@ metadata:
   author: diyushuang
   name: image-trace
   repository: https://github.com/diyushuang/langbot_plugin_image_trace
-  version: 1.0.2
+  version: 1.0.3
   icon: assets/icon.png
   description:
     en_US: 'Trace forwarded images back to their originals in group chats: pHash +

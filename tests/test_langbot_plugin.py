@@ -532,6 +532,84 @@ async def test_event_listener_component_dispatches_and_prevents_default(tmp_path
     await core.terminate()
 
 
+def test_random_settings_falls_back_to_image_bed_base(tmp_path):
+    plugin = FakePlugin()
+    core = ImageTraceCore(
+        plugin,
+        build_nested_config(
+            {
+                "image_bed_mode": "cloudflare_imgbed",
+                "image_bed_cfi_base_url": "https://img.example.com/",
+            }
+        ),
+        str(tmp_path),
+    )
+    assert core._random_settings()["base_url"] == "https://img.example.com"
+
+
+@pytest.mark.asyncio
+async def test_random_image_command_sends_image_chain(tmp_path):
+    from aiohttp import web
+
+    png = make_png((10, 120, 200), (96, 96))
+    port_holder = {}
+
+    async def handle_random(request):
+        return web.json_response({"url": f"http://127.0.0.1:{port_holder['port']}/file/a.png"})
+
+    async def handle_file(request):
+        return web.Response(body=png, content_type="image/png")
+
+    app = web.Application()
+    app.router.add_get("/random", handle_random)
+    app.router.add_get("/file/a.png", handle_file)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    port_holder["port"] = port
+    base = f"http://127.0.0.1:{port}"
+    try:
+        plugin = FakePlugin()
+        core = ImageTraceCore(
+            plugin,
+            build_nested_config(
+                {
+                    "random_media_base_url": base,
+                    "random_media_lan_base_url": base,
+                    "random_media_send_thumbnail": False,
+                    "random_media_retry_count": 0,
+                    "delivery_napcat_mode": "auto",
+                }
+            ),
+            str(tmp_path),
+        )
+        plugin.core = core
+        await core.initialize()
+        ctx = FakeEventContext(
+            lb_message.MessageChain([lb_message.Plain(text="/随机图")]),
+            launcher_type="person",
+            sender_id="20002",
+            role="MEMBER",
+        )
+        event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b", tmp_dir=core.tmp_dir)
+        parsed = parse_command(event.message_str, "/")
+        assert parsed == ("随机图", "")
+        ctx.prevent_default()
+        await dispatch(core, event, *parsed)
+        assert len(ctx.replies) == 1
+        chain = ctx.replies[0]
+        assert any(isinstance(comp, lb_message.Plain) for comp in chain.root)
+        images = [comp for comp in chain.root if isinstance(comp, lb_message.Image)]
+        assert len(images) == 1
+        assert images[0].base64.startswith("data:image/")
+        event.cleanup()
+        await core.terminate()
+    finally:
+        await runner.cleanup()
+
+
 @pytest.mark.asyncio
 async def test_plugin_rebuilds_core_when_config_appears_later(tmp_path, monkeypatch):
     from main import ImageTracePlugin

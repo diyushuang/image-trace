@@ -518,8 +518,23 @@ class ImageTraceCore:
         return delivery_config(self.config)
 
     def _random_settings(self) -> dict:
-        """归一化随机图配置组（random_media）；实现见 config.loader。"""
-        return random_settings(self.config, self._allowed_private_hosts)
+        """归一化随机图配置组（random_media）；实现见 config.loader。
+
+        未单独填写 random_media.base_url 时，回退到已配置的图床站点地址
+        （CloudFlare-ImgBed 的 cfi_base_url，或通用 HTTP 图床 api_url 的站点根），
+        避免只配置图床却忘记重复填写随机图地址导致 /随机图 直接报错。
+        """
+        settings = random_settings(self.config, self._allowed_private_hosts)
+        if not str(settings.get("base_url") or "").strip():
+            bed = effective_bed_cfg(self.config)
+            fallback = str(bed.get("cfi_base_url") or "").strip()
+            if not fallback:
+                parsed = urlsplit(str(bed.get("api_url") or "").strip())
+                if parsed.scheme in ("http", "https") and parsed.netloc:
+                    fallback = f"{parsed.scheme}://{parsed.netloc}"
+            if fallback:
+                settings["base_url"] = fallback.rstrip("/")
+        return settings
 
     @staticmethod
     def _lan_url_hosts(settings: dict) -> tuple[str, ...]:
