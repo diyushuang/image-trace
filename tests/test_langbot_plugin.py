@@ -75,12 +75,14 @@ class FakePlugin:
     def __init__(self):
         self.core = None
         self.sent_messages = []
+        self.execution = SimpleNamespace(invoke=self._invoke)
 
-    async def invoke_llm(self, **kwargs):
-        return SimpleNamespace(content="是")
+    async def _invoke(self, operation_id, **kwargs):
+        self.sent_messages.append({"operation_id": operation_id, **kwargs})
+        return {}
 
     async def send_message(self, **kwargs):
-        self.sent_messages.append(kwargs)
+        self.sent_messages.append({"send_message": True, **kwargs})
         return {"message_id": "sent-1"}
 
 
@@ -268,14 +270,16 @@ async def test_tool_event_sends_to_session_target(tmp_path):
         sender_id="7777",
         bot_uuid="bot-1",
     )
-    event = ToolEvent(plugin, session, core.config, bot_uuid="bot-1", tmp_dir=core.tmp_dir)
+    event = ToolEvent(
+        plugin, session, core.config, bot_uuid="bot-1", query_id=123, tmp_dir=core.tmp_dir
+    )
     await event.send_result(event.plain_result("hello"))
     assert plugin.sent_messages
     sent = plugin.sent_messages[0]
-    assert sent["bot_uuid"] == "bot-1"
-    assert sent["target_type"] == "group"
-    assert sent["target_id"] == "8888"
-    assert str(sent["message_chain"]) == "hello"
+    assert sent["operation_id"] == "reply_message"
+    assert sent["query_id"] == 123
+    assert sent["quote_origin"] is False
+    assert sent["message_chain"][0]["text"] == "hello"
     await core.terminate()
 
 
@@ -514,9 +518,9 @@ async def test_tool_component_sends_random_media_result(tmp_path):
         yield event.plain_result("随机图已发送")
 
     core.controllers.random.send_random_media = fake_send
-    result = await tool.call({"directory": "风景"}, session, 1)
+    result = await tool.call({"directory": "风景"}, session, 42)
     assert result == "随机图已发送"
     assert plugin.sent_messages
-    assert plugin.sent_messages[0]["target_type"] == "person"
-    assert plugin.sent_messages[0]["target_id"] == "9001"
+    assert plugin.sent_messages[0]["operation_id"] == "reply_message"
+    assert plugin.sent_messages[0]["query_id"] == 42
     await core.terminate()

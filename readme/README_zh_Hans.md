@@ -49,13 +49,11 @@
 ## 安装与启用
 
 1. 在 LangBot WebUI「插件」中从 GitHub 仓库安装本插件（或上传 `lbp build` 生成的 `.lbpkg` 包）；
-2. 安装后确认授权：
-   - `bot.message.send`：工具主动发送随机媒体；
-   - `models.invoke`：开启 AI 视觉复核时需要调用 LangBot 中配置的模型；
+2. 本插件声明为空权限（`permissions: {capabilities: [], workspace_operations: []}`），不申请任何全局能力。LangBot 4.12+ 仍会在安装后显示「待确认权限」，点击「授权」确认空权限即可启用；
 3. 在目标机器人的「事件路由 → 插件」中启用本插件（启用后其事件监听器才会收到消息）；
 4. 在聊天中发送 `/溯源帮助` 验证。
 
-> 若使用 LLM 工具 `sendRandomMedia`，还需在 Agent / 聊天的工具选择中启用该插件工具。
+> 指令回复通过事件上下文（`EventContext.reply`）发送，`sendRandomMedia` 工具通过当前查询的 `reply_message` 动作回复，均不依赖 `bot.message.send`；AI 视觉复核走配置的 OpenAI 兼容接口，不依赖 `models.invoke`。若使用 LLM 工具 `sendRandomMedia`，还需在 Agent / 聊天的工具选择中启用该插件工具。
 
 ## 快速开始
 
@@ -73,7 +71,8 @@
 | 图片回传 | OneBot 原生直发 / QQ 官方上传接管 / 标准消息链 | 统一走 LangBot 消息链（`event_context.reply` / `plugin.send_message`） |
 | 投递通道 | `delivery_napcat_mode` / `delivery_qq_mode` 双平台 | 仅使用 `delivery_napcat_*` 一组配置：`auto`/`bytes` 本地压缩后以 base64 字节发送，`url`/`url-scaled` 发送直链，`native` 原样交给适配器；QQ 官方专属上传通道不再需要 |
 | 本地文件 | 交给适配器读取本地路径 | 统一读成 base64 数据 URI 发送，兼容插件运行时与 Core 分进程/容器部署 |
-| AI 视觉复核 | 当前会话的 AstrBot LLM 提供商 | 配置 `basic_ai_verify_model`（LangBot 模型选择器），调用 `invoke_llm` |
+| AI 视觉复核 | 当前会话的 AstrBot LLM 提供商 | 配置 `basic_ai_verify_base_url` / `basic_ai_verify_model` / `basic_ai_verify_api_key`，直接请求 OpenAI 兼容 `/chat/completions`，不依赖 `models.invoke` |
+| 插件权限 | AstrBot 无此机制 | 声明空权限，避免因 `bot.message.send` / `models.invoke` 不可授予导致安装卡在权限确认 |
 | 群昵称 | OneBot `get_group_member_info` 接口 | 使用 LangBot 事件自带的群名片/昵称（`sender.member_name` / `nickname`），不再直接调 OneBot 接口 |
 | 管理员 | AstrBot 管理员列表 | 群主/管理员角色 + `basic_admin_ids` |
 | 发送记录 | 平台回执 `message_id` + 配文 | LangBot 回复接口不回传消息 ID，`/原图` 引用回查主要依赖配文匹配 + 文件名/缩略图/哈希兜底 |
@@ -92,7 +91,9 @@
 | `basic_scan_dirs` | `[]` | 本地图库目录绝对路径列表 |
 | `basic_hash_similarity_threshold` | `0.85` | 哈希命中阈值（0~1） |
 | `basic_ai_verify` | `false` | 是否用视觉大模型复核哈希命中 |
-| `basic_ai_verify_model` | 空 | AI 复核使用的 LangBot 多模态模型 |
+| `basic_ai_verify_base_url` | 空 | AI 复核接口地址（OpenAI 兼容 base，如 `https://api.openai.com/v1`） |
+| `basic_ai_verify_model` | 空 | AI 复核使用的视觉模型 ID |
+| `basic_ai_verify_api_key` | 空 | AI 复核接口 Bearer Key（可留空） |
 | `basic_register_admin_only` | `true` | 仅管理员可登记原图 |
 | `basic_max_images_per_query` | `3` | 单次溯源最多处理图片数（1~10） |
 | `basic_hash_size` | `16` | pHash 精度（4 的倍数），修改后需 `/溯源重扫 force` |
@@ -158,7 +159,8 @@ lbp build
 - **发送 `/溯源` 没反应**：确认插件已在目标机器人的「事件路由 → 插件」中启用，且 `basic_command_prefix` 与机器人命令前缀一致。
 - **群里需要 @ 机器人才触发**：LangBot 的事件监听器在 `*MessageReceived` 阶段触发，早于群响应规则；只要消息文本以指令前缀开头即可命中。若机器人配置了命令前缀白名单，请保证前缀一致。
 - **`/原图` 引用机器人发过的图查不到**：LangBot 适配器通常不把被引用消息 ID 传给插件，本插件会用被引用消息的配文匹配发送记录；仍失败时按文件名/缩略图/图片哈希兜底。可在配置 `image_bed` / `random_media` 后使用 `/原图 文件名` 直接按名取。
-- **AI 复核不生效**：需要在 `basic_ai_verify_model` 选择一个支持图片输入的多模态模型，并授予 `models.invoke`。
+- **AI 复核不生效**：需要同时填写 `basic_ai_verify_base_url` 与 `basic_ai_verify_model`（模型需支持图片输入），并按接口要求填写 `basic_ai_verify_api_key`。
+- **安装后提示「待确认权限」且没有授权按钮**：旧版本 LangBot 的权限确认按钮只在插件声明的权限可授予时出现；本插件 1.0.1 起声明为空权限，确认框里无需勾选任何能力，直接点「授权」即可。若仍无按钮，请确认当前账号角色为 owner / admin / developer（需要 `resource.manage`）。
 - **`/随机视频` 收到的是文件卡片**：LangBot 标准消息组件没有 Video 类型，视频以 `File` 组件发送。
 
 ## 许可证

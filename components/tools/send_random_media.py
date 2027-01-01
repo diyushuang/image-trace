@@ -30,6 +30,7 @@ class SendRandomMedia(Tool):
             session,
             core.config,
             bot_uuid=bot_uuid,
+            query_id=query_id,
             tmp_dir=core.tmp_dir,
         )
         texts: list[str] = []
@@ -47,4 +48,6 @@ class SendRandomMedia(Tool):
             return f"发送随机媒体失败：{type(exc).__name__}"
         finally:
             event.cleanup()
+        if event.last_error:
+            return f"发送随机媒体失败：{event.last_error}"
         return "\n".join(texts) if texts else "已发送随机媒体"

@@ -34,6 +34,8 @@ _EXTRA_KEYS = {
     "basic_command_prefix",
     "basic_admin_ids",
     "basic_ai_verify_model",
+    "basic_ai_verify_base_url",
+    "basic_ai_verify_api_key",
 }
 
 

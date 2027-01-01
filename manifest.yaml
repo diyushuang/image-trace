@@ -4,7 +4,7 @@ metadata:
   author: diyushuang
   name: image-trace
   repository: https://github.com/diyushuang/langbot_plugin_image_trace
-  version: 1.0.0
+  version: 1.0.1
   icon: assets/icon.png
   description:
     en_US: 'Trace forwarded images back to their originals in group chats: pHash +
@@ -21,9 +21,7 @@ metadata:
   license: AGPL-3.0
 spec:
   permissions:
-    capabilities:
-    - bot.message.send
-    - models.invoke
+    capabilities: []
     workspace_operations: []
   config:
   - name: basic_data_dir
@@ -59,13 +57,35 @@ spec:
     default: []
     required: false
   - name: basic_ai_verify_model
-    type: llm-model-selector
+    type: string
     label:
-      en_US: AI verify vision model
+      en_US: AI verify model
       zh_Hans: AI 视觉复核模型
     description:
-      en_US: Vision-capable LLM used when basic_ai_verify is enabled
-      zh_Hans: 开启 AI 视觉复核时使用的多模态模型（需支持图片输入）
+      en_US: OpenAI-compatible vision model ID used when basic_ai_verify is enabled
+      zh_Hans: 开启 AI 视觉复核时使用的视觉模型 ID（OpenAI 兼容接口）
+    required: false
+    default: ''
+  - name: basic_ai_verify_base_url
+    type: string
+    label:
+      en_US: AI verify API base URL
+      zh_Hans: AI 视觉复核接口地址
+    description:
+      en_US: OpenAI-compatible base URL, e.g. https://api.openai.com/v1 (request goes
+        to {base}/chat/completions)
+      zh_Hans: OpenAI 兼容接口地址，如 https://api.openai.com/v1（实际请求 {base}/chat/completions）
+    default: ''
+    required: false
+  - name: basic_ai_verify_api_key
+    type: string
+    label:
+      en_US: AI verify API key
+      zh_Hans: AI 视觉复核 API Key
+    description:
+      en_US: Optional Bearer token for the AI verify endpoint
+      zh_Hans: AI 视觉复核接口的 Bearer 鉴权 Key，可留空
+    default: ''
     required: false
   - name: basic_search_engine
     label:

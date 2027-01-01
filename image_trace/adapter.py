@@ -342,7 +342,7 @@ class LangBotEvent(_BaseEvent):
 
 
 class ToolEvent(_BaseEvent):
-    """由 LangBot Tool 调用构造的事件（无 EventListener 上下文，主动发送）。"""
+    """由 LangBot Tool 调用构造的事件（无 EventListener 上下文，回复当前查询）。"""
 
     def __init__(
         self,
@@ -351,11 +351,14 @@ class ToolEvent(_BaseEvent):
         config: dict,
         *,
         bot_uuid: str,
+        query_id: int = 0,
         tmp_dir: str,
     ) -> None:
         self.plugin = plugin
         self.config = config or {}
         self.bot_uuid = str(bot_uuid or "")
+        self.query_id = int(query_id or 0)
+        self.last_error = ""
         self._tmp_files: list[str] = []
         self._image_trace_sent = False
         self._image_trace_defer_stop = False
@@ -380,18 +383,18 @@ class ToolEvent(_BaseEvent):
         return self.sender_id
 
     async def reply_chain(self, chain: list) -> None:
+        """通过事件上下文动作回复当前查询（无需 bot.message.send 能力）。"""
         lb_chain = to_langbot_chain(chain)
-        target_type = "group" if self.launcher_type == "group" else "person"
         try:
-            await self.plugin.send_message(
-                bot_uuid=self.bot_uuid,
-                target_type=target_type,
-                target_id=self.launcher_id,
-                message_chain=lb_chain,
-                timeout=180,
+            await self.plugin.execution.invoke(
+                "reply_message",
+                query_id=self.query_id,
+                message_chain=lb_chain.model_dump(mode="json"),
+                quote_origin=False,
             )
         except Exception as exc:
-            logger.warning(f"LangBot 主动发送消息失败: {exc}")
+            self.last_error = str(exc)
+            logger.warning(f"LangBot 回复当前查询失败: {exc}")
 
     def cleanup(self) -> None:
         for path in self._tmp_files:

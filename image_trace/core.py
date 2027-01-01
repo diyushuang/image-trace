@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from urllib.parse import unquote, urlparse, urlsplit
+
+import aiohttp
 
 from . import segments as Comp
 from .adapter import LangBotEvent as AstrMessageEvent
@@ -117,6 +120,7 @@ from .services import (
 )
 from .services.checkin_identity import checkin_sender_name
 from .storage import StorageRegistry
+from .url_guard import read_limited_text
 from .vector_search import VectorEngine
 from .weibo_posts import WeiboPost
 
@@ -1003,27 +1007,87 @@ class ImageTraceCore:
         return False
 
     async def _ai_verify(self, query_path: str, hits: list) -> list:
-        """用 LangBot 配置的视觉大模型复核候选图是否为同一张图。
+        """用配置的 OpenAI 兼容视觉接口复核候选图是否为同一张图。
 
-        模型由 basic_ai_verify_model（llm-model-selector）指定；未配置或调用
-        失败时静默降级为纯哈希结果。候选之间彼此独立，并发送审。
+        不依赖 LangBot 的 `models.invoke` 权限：直接经受管 HTTP 客户端请求
+        `basic_ai_verify_base_url` 下的 `/chat/completions`。未配置或调用失败时
+        静默降级为纯哈希结果；候选之间彼此独立，并发送审。
         """
-        model_uuid = str(
-            dict_group(self.config, "basic").get("ai_verify_model") or ""
-        ).strip()
-        if not model_uuid:
-            logger.info("未配置 AI 复核模型（basic.ai_verify_model），跳过 AI 复核。")
+        basic = dict_group(self.config, "basic")
+        base_url = str(basic.get("ai_verify_base_url") or "").strip().rstrip("/")
+        model = str(basic.get("ai_verify_model") or "").strip()
+        api_key = str(basic.get("ai_verify_api_key") or "").strip()
+        if not base_url or not model:
+            logger.info(
+                "未配置 AI 复核接口（basic.ai_verify_base_url / basic.ai_verify_model），跳过 AI 复核。"
+            )
             return hits
-
-        from langbot_plugin.api.entities.builtin.provider.message import (
-            ContentElement,
-            Message,
+        endpoint = (
+            base_url
+            if base_url.endswith("/chat/completions")
+            else f"{base_url}/chat/completions"
         )
 
-        def image_element(path: str):
+        def image_data_url(path: str) -> str:
             with open(path, "rb") as handle:
                 encoded = base64.b64encode(handle.read()).decode("ascii")
-            return ContentElement.from_image_base64(encoded)
+            return f"data:{image_mime(path) or 'image/jpeg'};base64,{encoded}"
+
+        async def ask(cand_path: str) -> str:
+            payload = {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "请判断这两张图片是否为同一张图片（允许压缩、缩放、"
+                                    "裁剪、加水印等差异）。只回答：是、否、不确定。"
+                                ),
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": image_data_url(cand_path)},
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": image_data_url(query_path)},
+                            },
+                        ],
+                    }
+                ],
+                "temperature": 0,
+                "max_tokens": 16,
+            }
+
+            def prepare(_url: str, _method: str, cross_origin: bool) -> dict:
+                headers = {"Content-Type": "application/json"}
+                if api_key and not cross_origin:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                return {"headers": headers, "json": payload}
+
+            client = await self._get_http()
+            async with await client.request(
+                "POST",
+                endpoint,
+                prepare=prepare,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                resp.raise_for_status()
+                body = await read_limited_text(resp, 256 * 1024)
+            data = json.loads(body)
+            content = (
+                ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+                or ""
+            )
+            if isinstance(content, list):
+                content = "".join(
+                    str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                    for part in content
+                )
+            return str(content).strip()
 
         async def verify(cand):
             """返回保留的候选；被否决时返回 None。"""
@@ -1033,29 +1097,7 @@ class ImageTraceCore:
             if not cand_path:
                 return cand  # 候选无本地文件，无法复核，保留哈希结论
             try:
-                message = Message(
-                    role="user",
-                    content=[
-                        ContentElement.from_text(
-                            "请判断这两张图片是否为同一张图片（允许压缩、缩放、裁剪、"
-                            "加水印等差异）。只回答：是、否、不确定。"
-                        ),
-                        image_element(cand_path),
-                        image_element(query_path),
-                    ],
-                )
-                response = await self.plugin.invoke_llm(
-                    llm_model_uuid=model_uuid,
-                    messages=[message],
-                )
-                answer = ""
-                content = getattr(response, "content", "")
-                if isinstance(content, str):
-                    answer = content.strip()
-                elif isinstance(content, list):
-                    answer = "".join(
-                        str(getattr(part, "text", "") or "") for part in content
-                    ).strip()
+                answer = await ask(cand_path)
                 logger.debug(f"AI 复核 #{cand.id} -> {answer}")
                 return None if self._is_negative_answer(answer) else cand
             except Exception as e:
