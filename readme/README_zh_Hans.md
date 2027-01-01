@@ -48,10 +48,19 @@
 
 ## 安装与启用
 
-1. 在 LangBot WebUI「插件」中从 GitHub 仓库安装本插件（或上传 `lbp build` 生成的 `.lbpkg` 包）；
-2. 本插件声明为空权限（`permissions: {capabilities: [], workspace_operations: []}`），不申请任何全局能力。LangBot 4.12+ 仍会在安装后显示「待确认权限」，点击「授权」确认空权限即可启用；
-3. 在目标机器人的「事件路由 → 插件」中启用本插件（启用后其事件监听器才会收到消息）；
-4. 在聊天中发送 `/溯源帮助` 验证。
+### 从 GitHub 链接安装的完整流程（LangBot 4.12+）
+
+仓库地址：`https://github.com/diyushuang/langbot-image-trace`（`main` 分支）。**仓库名必须与 `manifest.yaml` 的 `metadata.name` 一致**（均为 `langbot-image-trace`）：LangBot 的安装弹窗会按 `owner/repo` 请求插件权限接口，名称不一致会 404，弹窗只显示「需要确认插件权限」和一个无效的「重试」按钮。
+
+1. 在 LangBot WebUI「插件 → 添加插件 → GitHub」中填入 `https://github.com/diyushuang/langbot-image-trace`（或 `diyushuang/langbot-image-trace`），选择 `main` 分支，提交安装；
+2. 等待任务完成。新装插件在 LangBot 中**一律先停用并等待权限确认**（GitHub 安装不支持自动确认，只有市场安装/初始化向导的 `auto_confirm_permissions` 可以一步确认）；
+3. 安装弹窗会显示「需要确认插件权限」并内嵌「插件权限」面板。本插件声明为空权限（`permissions: {capabilities: [], workspace_operations: []}`），无需勾选，直接点击面板右上角的「授权」→ 确认即可；如果面板仍显示「重试」，请刷新页面后到「插件 → 图片溯源 → 插件权限」中点击「授权」（并确认没有旧名字 `diyushuang/image-trace` 或 `diyushuang/langbot_plugin_image_trace` 的残留安装）；
+4. 授权后插件自动启动。再到目标机器人的「事件路由 → 插件」中启用本插件（启用后事件监听器才会收到消息）；
+5. 在聊天中发送 `/溯源帮助` 验证。
+
+> 手动上传 `lbp build` 生成的 `.lbpkg` 包流程相同：安装完成后同样需要点一次「授权」。如果之前装过旧仓库名/旧插件名的版本，请先在插件列表删除旧安装，避免同一插件出现两个安装条目。
+
+> 若使用 LLM 工具 `sendRandomMedia`，还需在 Agent / 聊天的工具选择中启用该插件工具。
 
 > 指令回复通过事件上下文（`EventContext.reply`）发送，`sendRandomMedia` 工具通过当前查询的 `reply_message` 动作回复，均不依赖 `bot.message.send`；AI 视觉复核走配置的 OpenAI 兼容接口，不依赖 `models.invoke`。若使用 LLM 工具 `sendRandomMedia`，还需在 Agent / 聊天的工具选择中启用该插件工具。
 
