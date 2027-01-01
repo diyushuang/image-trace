@@ -1,0 +1,1699 @@
+"""LangBot 图片溯源插件核心（宿主门面）。
+
+群内发送或引用图片 + 触发指令 -> 提取图片 -> 按当前引擎检索原图并回传：
+
+- 哈希引擎：本地计算感知哈希特征（pHash/dHash/aHash），与本地图库比对
+  汉明距离（检索仅用 pHash，dHash/aHash 预留作二级确认字段）；
+- 向量引擎：调用多模态向量 AI 生成向量，到 Qdrant 向量库检索图床图片；
+- auto 引擎：向量优先，未命中或不可用时回退哈希。
+
+- 消息的接收与发送通过 LangBot 事件与消息链 API 完成（适配层见 adapter.py）；
+- 所有出网请求（下载兜底/图床/向量服务）统一经 url_guard 做 SSRF 校验；
+- 可选使用 LangBot 配置的视觉大模型对哈希命中结果做二次复核（ai_verify 开关）。
+
+分层结构：core（本模块，宿主门面）→ controllers → services → search / storage / delivery。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import time
+from collections.abc import AsyncGenerator
+from types import SimpleNamespace
+from urllib.parse import unquote, urlparse, urlsplit
+
+from . import segments as Comp
+from .adapter import LangBotEvent as AstrMessageEvent
+from .checkin_card import QuoteLibrary, strip_emoji
+from .checkin_store import CheckinStore
+from .common import (
+    AI_VERIFY_MAX_CANDIDATES,
+    MEMORY_DOWNLOAD_MAX_BYTES,
+    PLAN_TOTAL_TIMEOUT,
+    PROBE_CONCURRENCY,
+    SCALED_VERIFY_COOLDOWN_SECONDS,
+    TMP_MAX_AGE_SECONDS,
+    as_int,
+    read_bytes,
+)
+from .config.loader import (
+    bool_cfg,
+    checkin_settings,
+    delivery_config,
+    dict_group,
+    effective_bed_cfg,
+    encode_options,
+    engine_choice,
+    float_cfg,
+    int_cfg,
+    random_settings,
+    scalar_cfg,
+    verify_scaled,
+)
+from .config.migrations import (
+    BUCKET_MODES,
+    LAYOUT_VERSION,
+    SCALAR_PATHS,
+    migrate_bucket_config,
+)
+from .config.typed import DEFAULT_BASIC, DEFAULT_LIMITS
+from .controllers import (
+    AdminController,
+    CheckinController,
+    OriginalController,
+    RandomController,
+    RegisterController,
+    TraceController,
+)
+from .delivery import DeliveryService
+from .delivery.primitives import (
+    mark_compressed_captions,
+    mention_prefix,
+    prepare_delivery_blocks,
+    url_delivery_plan,
+)
+from .features import (
+    avif_available,
+    heif_available,
+    image_bytes_ok,
+    image_file_ok,
+    image_mime,
+    phash_hex_len,
+)
+from .hash_index import REMOTE_HASH_PAYLOAD_KEYS, HashIndex
+from .http_client import GuardedHttpClient
+from .image_bed import MODE_CFB
+from .image_delivery import (
+    CompressionEvidence,
+    DeliveryTarget,
+    delivery_target,
+)
+from .library import ImageLibrary
+from .log import logger
+from .media.image_source import ImageSource, ResolvedImage
+from .media_history import MediaHistory
+from .random_media import (
+    RandomMediaClient,
+    clean_display_name,
+    is_thumbnail_url,
+    media_filename,
+    swap_url_origin,
+)
+from .search import (
+    AutoSearchEngine,
+    HashSearchEngine,
+    VectorSearchEngine,
+)
+from .sent_messages import SentMessageStore
+from .services import (
+    CheckinRenderService,
+    CheckinService,
+    OriginalService,
+    RandomService,
+    TraceService,
+    WeiboService,
+)
+from .services.checkin_identity import checkin_sender_name
+from .storage import StorageRegistry
+from .vector_search import VectorEngine
+from .weibo_posts import WeiboPost
+
+# 兼容旧引用：常量已迁到 config.migrations。
+_LAYOUT_VERSION = LAYOUT_VERSION
+_SCALAR_PATHS = SCALAR_PATHS
+
+PLUGIN_NAME = "langbot_plugin_image_trace"
+# 扫描目录认可的图片扩展名。TIFF 由 Pillow 原生支持；AVIF 只有 Pillow 11.3+
+# 能解码，旧环境收进来只会让每张 AVIF 都记一条「扫描失败」，故按能力开关。
+# HEIC/HEIF 同理：没有 pillow-heif 时每张都会解码失败，不应纳入扫描。
+IMAGE_EXTS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".jfif",
+    ".tif",
+    ".tiff",
+} | ({".heic", ".heif"} if heif_available() else set()) | (
+    {".avif"} if avif_available() else set()
+)
+
+
+class ImageTraceCore:
+    """插件宿主门面：组装依赖、承载配置/图片解析/投递薄委托，业务流程在 controllers / services。"""
+
+    def __init__(self, plugin, config: dict, data_dir: str):
+        self.plugin = plugin
+        self.config = config
+        self.data_dir = data_dir
+        self.tmp_dir = os.path.join(self.data_dir, "tmp")
+        os.makedirs(self.tmp_dir, exist_ok=True)
+        # 旧布局迁移（新装用户无旧键，迁移为空操作；保留以兼容从旧布局迁入的配置）
+        # pHash 十六进制长度 = phash_hex_len(hash_size)（packbits 补齐到字节
+        # 边界）；hash_size 必须为 4 的倍数，否则长度公式与旧数据对不上，
+        # 全库记录都会被判为不匹配、索引静默清空
+        hash_size = as_int(scalar_cfg(self.config, "hash_size"), DEFAULT_BASIC.hash_size)
+        if not 4 <= hash_size <= 32 or hash_size % 4 != 0:
+            logger.warning(
+                f"hash_size 配置值 {hash_size} 无效（须为 4~32 之间 4 的倍数，"
+                "如 8/16/24/32），已回退为默认 16。"
+            )
+            hash_size = DEFAULT_BASIC.hash_size
+        self.hash_size = hash_size
+        self.library = ImageLibrary(
+            os.path.join(self.data_dir, "library.db"),
+            expected_phash_hex_len=phash_hex_len(hash_size),
+        )
+        self.hash_threshold = max(
+            0.0,
+            min(1.0, float_cfg(self.config, "similarity_threshold", DEFAULT_BASIC.hash_similarity_threshold)),
+        )
+        # 配置上限：这两个值直接放大网络请求量与消息长度，手改离谱值时必须收敛
+        self.top_n = max(0, min(50, int_cfg(self.config, "top_n", DEFAULT_BASIC.top_n)))
+        self.max_images_per_query = max(
+            1,
+            min(10, int_cfg(self.config, "max_images_per_query", DEFAULT_BASIC.max_images_per_query)),
+        )
+        # v1.2.x 的储存桶配置先迁移，再合并（储存桶完整时优先于图床）
+        migrate_bucket_config(self.config)
+        self._bed_cfg = effective_bed_cfg(self.config)
+        self._http: GuardedHttpClient | None = None
+        # 内网直连白名单按实例持有：交给本实例的 GuardedHttpClient，避免多个
+        # 插件实例通过模块级全局集合互相覆盖（旧实现 terminate 会清掉别人的白名单）
+        self._allowed_private_hosts: set[str] = set()
+        self.storage = StorageRegistry(self.data_dir, self._bed_cfg, self._get_http)
+        self.vector = VectorEngine(config, self._get_http)
+        # 图床感知哈希索引：把 img-indexer 入库时预置的 pHash 拉到本地，
+        # 让哈希引擎也能反查图床里的图（scan_dirs 只能扫本地目录，覆盖不到）
+        self.remote_hash = HashIndex(
+            os.path.join(self.data_dir, "remote_phash.json"),
+            expected_phash_hex_len=phash_hex_len(hash_size),
+        )
+        self._remote_hash_task: asyncio.Task | None = None
+        # 回传过的原图直链的历史（供 /原图 找回）；随机图客户端惰性构造
+        self.history = MediaHistory()
+        # 发图回执：message_id → 本条消息发出去的原图。引用消息带 Reply.id，
+        # /原图 优先按这条**发送记录**精确取回，不再靠文件名或内容哈希猜。
+        # 落盘到 data_dir/sent_messages.json，重启后仍能回查旧消息。
+        self.sent_messages = SentMessageStore(
+            path=os.path.join(self.data_dir, "sent_messages.json")
+        )
+        self._random_media_client: RandomMediaClient | None = None
+        # 每日签到：独立 SQLite 记录（按用户全局一天一次）与语句库（首次取句时构造）。
+        # 签到是附属功能：DB 打不开时降级为「签到不可用」，不能拖垮整个插件加载。
+        self.checkin_store: CheckinStore | None = None
+        try:
+            self.checkin_store = CheckinStore(os.path.join(self.data_dir, "checkin.db"))
+        except Exception as exc:
+            logger.error(f"签到数据库初始化失败，/签到 将不可用: {exc}")
+        self._quote_library_cache: QuoteLibrary | None = None
+        # 微博签到：文案源目录 + 预生成映射表。仓库不附带生成脚本；映射表由
+        # 离线流程调用 weibo_posts.save_post_map 写出，签到只读本地 JSON，
+        # 不请求微博、不算 pHash。
+        self.weibo_dir = os.path.join(self.data_dir, "weibo")
+        self.weibo_thumb_dir = os.path.join(self.weibo_dir, "thumbs")
+        try:
+            os.makedirs(self.weibo_thumb_dir, exist_ok=True)
+        except OSError as exc:
+            logger.warning(f"微博文案目录创建失败，微博签到将回退随机语句: {exc}")
+        self._weibo_posts_cache: list[WeiboPost] | None = None
+        self._weibo_meta_cache: dict = {}
+        self._weibo_signature: tuple | None = None
+        self._weibo_empty_warned = False
+        # 图床缩放能力冷却截止时刻（time.monotonic 口径，0 表示未观测到拒绝）。
+        # 探测到 API 级拒绝（405/501 等）后的一段时间内不再探测缩放版。
+        self._scaled_verify_unsupported_until = 0.0
+        # 图片获取（解析/兜底下载/URL 探测）：事件与消息组件的适配留在本类，
+        # 内部只依赖注入的 HTTP 客户端、临时目录与大小上限
+        self.image_source = ImageSource(
+            http_getter=self._get_http,
+            tmp_dir=self.tmp_dir,
+            remove_file=self._remove_quiet,
+            size_limit_bytes=self._download_limit_bytes,
+            on_scaled_unsupported=self._note_scaled_unsupported,
+            heif_ready=lambda: heif_available(),
+            memory_limit_bytes=lambda: MEMORY_DOWNLOAD_MAX_BYTES,
+        )
+        self._cleanup_tmp()
+        # 命令处理器实现在 controllers/；这里组装一次，main 只保留命令注册与
+        # 同名薄委托（测试对 plugin._xxx 的 monkeypatch 仍按实例属性生效）
+        self.controllers = SimpleNamespace(
+            trace=TraceController(self, self.config),
+            register=RegisterController(self, self.config),
+            original=OriginalController(self, self.config),
+            random=RandomController(self, self.config),
+            checkin=CheckinController(self, self.config),
+            admin=AdminController(self, self.config),
+        )
+        # 先吃磁盘缓存（同步、瞬时），网络刷新交给生命周期钩子里的后台任务——
+        # __init__ 里不能建 Task（此时还没有运行中的事件循环）
+        cache_note = ""
+        if self.remote_hash_on() and self.remote_hash.load_cache():
+            cache_note = f"（图床哈希缓存 {self.remote_hash.count} 条）"
+        engine = engine_choice(self.config)
+        vector_note = "（向量引擎已启用）" if self.vector.enabled and engine != "hash" else ""
+        bucket_note = (
+            f"（储存桶 {self._bed_mode()} 优先）" if self._bed_mode() in BUCKET_MODES else ""
+        )
+        logger.info(
+            f"图片溯源插件已加载，当前图库共 {self.library.count()} 条，"
+            f"引擎={engine} {vector_note}{bucket_note}{cache_note}"
+        )
+
+        # 业务流程服务。服务只接收 host 门面，不反向 import main；
+        # 原有 self._xxx 委托仍保留，测试的 monkeypatch 点不变。
+        self.services = SimpleNamespace(
+            trace=TraceService(
+                host=self,
+                bool_cfg=lambda key, default=None: self._bool_cfg(key, default),
+            ),
+            checkin=CheckinService(
+                host=self,
+                checkin_settings=lambda: self._checkin_settings(),
+                random_settings=lambda: self._random_settings(),
+            ),
+            random=RandomService(host=self),
+            original=OriginalService(host=self),
+            weibo=WeiboService(host=self),
+            checkin_render=CheckinRenderService(host=self),
+        )
+        # 投递编排（去重/建请求/offbox 前置/计划/选通道/执行/记账）
+        self.delivery = DeliveryService(
+            host=self,
+            delivery_config=lambda: self._delivery_config(),
+        )
+
+
+    # ------------------------------------------------------------------
+    # 图床哈希索引（后台刷新）
+    # ------------------------------------------------------------------
+
+    def remote_hash_on(self) -> bool:
+        """图床哈希索引开关（默认开；只需 Qdrant 可达，不依赖 embedding）。
+
+        拉取只调用 Qdrant scroll，不碰向量化接口；因此启用判定用 qdrant_ready
+        而不是 vector.enabled——只配 Qdrant、不配 embedding 的纯哈希部署同样
+        应该能用图床哈希索引。
+        """
+        return self._bool_cfg("remote_hash_enabled", DEFAULT_LIMITS.remote_hash_enabled) and bool(
+            getattr(self.vector, "qdrant_ready", False)
+        )
+
+    def _remote_hash_ttl(self) -> int:
+        """缓存最长有效期（秒）。缓存新鲜时启动/溯源都不重新拉取。"""
+        return max(300, int_cfg(self.config, "remote_hash_ttl", DEFAULT_LIMITS.remote_hash_ttl))
+
+    def _remote_hash_max_points(self) -> int:
+        """拉取上限（0 = 不限）。用于先小样本验证链路，再放开全量。"""
+        return max(
+            0, int_cfg(self.config, "remote_hash_max_points", DEFAULT_LIMITS.remote_hash_max_points)
+        )
+
+    def _remote_hash_cache_fresh(self) -> bool:
+        """本地缓存是否仍在 remote_hash_ttl 有效期内且确实有可用条目。
+
+        仅有 built_at 不够：切换 hash_size 后旧缓存全部长度不符，load_cache
+        仍会返回成功但 count 为 0；此时若按 TTL 判「新鲜」，图床哈希腿会静默
+        空转直到 TTL 到期。要求 count > 0 才能在空缓存时触发重建。
+        """
+        built_at = float(getattr(self.remote_hash, "built_at", 0.0) or 0.0)
+        return (
+            built_at > 0
+            and self.remote_hash.count > 0
+            and (time.time() - built_at) < self._remote_hash_ttl()
+        )
+
+    def _maybe_start_remote_hash_refresh(self) -> None:
+        """缓存过期或缺失时才启动刷新。
+
+        此前 /溯源 每次都调 start_remote_hash_refresh，而任务完成后 done() 为真，
+        于是刷新完的下一次溯源又会翻一遍全量 Qdrant（2.4 万点/47 页）。用 TTL
+        收口后：缓存新鲜就不刷；过期后由重启或下一次 /溯源 触发一次重建。
+        """
+        if not self.remote_hash_on() or self._remote_hash_cache_fresh():
+            return
+        self.start_remote_hash_refresh()
+
+    async def _refresh_remote_hash(self) -> None:
+        """从 Qdrant 拉全量 pHash 重建本地索引。异常不出后台任务。"""
+        try:
+            points = await self.vector.scroll_payloads(
+                key="phash",
+                # 必须显式带上展示字段：scroll 默认只取 key 一个字段，缺 image_url
+                # 会让 HashIndex.build 把全部点判成「无直链」跳过（索引恒为 0 条）
+                with_payload_keys=list(REMOTE_HASH_PAYLOAD_KEYS),
+                page_size=512,
+                max_points=self._remote_hash_max_points(),
+            )
+            count = await asyncio.to_thread(self.remote_hash.build, points)
+            logger.info(
+                f"图床哈希索引已刷新：{count} 条可用"
+                f"（远端点位 {len(points) if isinstance(points, list) else 0}），"
+                f"缓存于 {self.remote_hash.cache_path}"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"图床哈希索引刷新失败（沿用已有缓存）: {exc}")
+
+    def start_remote_hash_refresh(self) -> None:
+        """启动后台刷新任务（幂等）：已有一个在跑就不再起第二个。
+
+        直接调用表示“此刻就刷”；常规入口应走 _maybe_start_remote_hash_refresh，
+        由 remote_hash_ttl 决定要不要刷。
+
+        启动即刷新 vs 按需刷新：刷新要翻 ~47 页（2.4 万点），耗时数秒到数十秒。
+        放在启动后台跑，首次 /溯源 就能命中；若拖到首次查询再拉，用户会先吃到
+        一次「未命中」——而「未命中」是个确定结论，比查不到更误导人。
+        """
+        if not self.remote_hash_on():
+            return
+        if self._remote_hash_task is not None and not self._remote_hash_task.done():
+            return
+        self._remote_hash_task = asyncio.create_task(self._refresh_remote_hash())
+
+    # ------------------------------------------------------------------
+    # 配置读取
+    # ------------------------------------------------------------------
+
+    def _bool_cfg(self, key: str, default: bool) -> bool:
+        """布尔配置：未配置（缺键/空串/null）时取默认值，与数值配置口径一致。"""
+        return bool_cfg(self.config, key, default)
+
+    def _bed_mode(self) -> str:
+        """生效的存储模式（storage_bucket 优先合并后的图床配置）。"""
+        return str(self._bed_cfg.get("mode") or "local")
+
+    def _storage_line(self) -> str:
+        """/溯源状态 的存储方式一行：标明生效来源（储存桶优先于图床）。"""
+        bucket_mode = str(dict_group(self.config, "storage_bucket").get("mode") or "").strip()
+        bed_mode = str(dict_group(self.config, "image_bed").get("mode") or "local")
+        active = self._bed_mode()
+        if bucket_mode in BUCKET_MODES:
+            if active == bucket_mode:
+                return f"· 存储方式：储存桶 {bucket_mode}（优先于图床 {bed_mode}）"
+            return f"· 存储方式：图床 {active}（储存桶 {bucket_mode} 配置不完整，未生效）"
+        return f"· 存储方式：图床 {active}"
+
+    # ------------------------------------------------------------------
+    # 图片提取与解析
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _image_identity(seg) -> set:
+        """图片段可用于去重的标识集合（url / file / path 全部收集）。
+
+        同一张图在消息链与被引用消息里往往只带其中一部分字段（链里是 url、
+        Reply.chain 里只有 file），只取其一就会把同一张图判成两张：/溯源 于是
+        对同一张图跑两遍、回传两遍，表现为「图片被重复发送」。
+        """
+        keys = set()
+        for name in ("url", "file", "path"):
+            value = getattr(seg, name, None)
+            if value:
+                keys.add(str(value))
+        return keys
+
+    @classmethod
+    def _extract_images(cls, event: AstrMessageEvent) -> list:
+        """提取消息链与被引用消息中的图片段（按链接/文件名去重）。"""
+        found: list = []
+        seen: set = set()
+
+        def push(seg) -> None:
+            keys = cls._image_identity(seg) or {f"id:{id(seg)}"}
+            if keys & seen:
+                return
+            seen.update(keys)
+            found.append(seg)
+
+        for seg in event.message_obj.message or []:
+            if isinstance(seg, Comp.Image):
+                push(seg)
+            elif isinstance(seg, Comp.Reply):
+                for sub in getattr(seg, "chain", None) or []:
+                    if isinstance(sub, Comp.Image):
+                        push(sub)
+        return found
+
+    @staticmethod
+    def _probe_mime(path: str):
+        """解析探测：返回 (None, mime) 表示有效，None 表示无效；不抛错。"""
+        mime = image_mime(path)
+        return (None, mime) if mime else None
+
+    async def _resolve_local(self, seg, *, probe) -> ResolvedImage:
+        """把图片段解析为本地文件（解析/兜底下载/失败分诊见 media.image_source）。"""
+        return await self.image_source.resolve(seg, probe=probe)
+
+    def _download_limit_bytes(self) -> int:
+        """回传兜底下载的大小上限（字节）：limits.max_download_mb。"""
+        return max(1, int_cfg(self.config, "max_download_mb", DEFAULT_LIMITS.max_download_mb)) * 1024 * 1024
+
+    async def _download(self, url: str, *, size_limit: int | None = None) -> str:
+        """下载到临时文件，返回路径（实现见 media.image_source）。"""
+        return await self.image_source.download(url, size_limit=size_limit)
+
+    async def _download_bytes(self, url: str) -> bytes:
+        """下载到内存（实现见 media.image_source）。"""
+        return await self.image_source.download_bytes(url)
+
+    async def _probe_url(
+        self, url: str, cache: dict | None = None, *, allow_range: bool = True
+    ) -> tuple[bool | None, int | None]:
+        """轻量探测 URL 存在性与响应体长度（实现见 media.image_source）。"""
+        return await self.image_source.probe(url, cache, allow_range=allow_range)
+
+    def _note_scaled_unsupported(self, status: int) -> None:
+        """记录「图床处理不了缩放请求」，随后一段时间跳过缩放探测。"""
+        self._scaled_verify_unsupported_until = (
+            time.monotonic() + SCALED_VERIFY_COOLDOWN_SECONDS
+        )
+        logger.info(
+            f"图床拒绝了缩放请求（HTTP {status}）：{SCALED_VERIFY_COOLDOWN_SECONDS} 秒内"
+            "不再探测缩放版（配文相应不再标注「已压缩」）"
+        )
+
+    def _scaled_verify_cooling(self) -> bool:
+        """是否处在「图床不支持缩放」的冷却期内。"""
+        return time.monotonic() < self._scaled_verify_unsupported_until
+
+    async def _get_http(self) -> GuardedHttpClient:
+        """惰性构造本实例唯一的受管 HTTP 客户端（带实例级内网直连白名单）。"""
+        if self._http is None:
+            # 连接器启用 IP 钉扎：出网连接只允许落在 url_guard 校验过的地址上。
+            # 内网直连白名单按实例传入，避免多实例共享模块级全局集合。
+            self._http = GuardedHttpClient(self._allowed_private_hosts)
+        return self._http
+
+    def _cleanup_tmp(self) -> None:
+        """清理超过保留时限的临时文件（插件加载与卸载时各执行一次）。"""
+        try:
+            now = time.time()
+            for name in os.listdir(self.tmp_dir):
+                path = os.path.join(self.tmp_dir, name)
+                if os.path.isfile(path) and now - os.path.getmtime(path) > TMP_MAX_AGE_SECONDS:
+                    os.remove(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _remove_quiet(path: str) -> None:
+        try:
+            if path and os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def _delivery_config(self) -> tuple[str, int, int, str]:
+        """当前通道配置 (mode, max_side, quality, scaled_url_style)；解析见 config.loader.delivery_config。"""
+        return delivery_config(self.config)
+
+    def _random_settings(self) -> dict:
+        """归一化随机图配置组（random_media）；实现见 config.loader。"""
+        return random_settings(self.config, self._allowed_private_hosts)
+
+    @staticmethod
+    def _lan_url_hosts(settings: dict) -> tuple[str, ...]:
+        """内网直连模式下允许改写源的主机集合：内网 base 与公网 base 的主机名。
+
+        图床自己产出的直链只可能落在这两个主机上（/random 按请求 Host 生成、
+        Qdrant 登记的是公网域名），命中才改写成内网源，第三方链接不受影响。
+        """
+        lan = str((settings or {}).get("lan_base_url") or "").strip()
+        if not lan:
+            return ()
+        hosts = [urlsplit(lan).hostname or ""]
+        base_host = urlsplit(str((settings or {}).get("base_url") or "")).hostname
+        if base_host:
+            hosts.append(base_host)
+        return tuple(host for host in hosts if host)
+
+    @staticmethod
+    def _delivery_target(event: AstrMessageEvent) -> DeliveryTarget:
+        """当前事件的推送目标画像。
+
+        LangBot 统一通过消息链/平台适配器发送，不再使用 OneBot 原生直发或
+        QQ 官方上传接管，因此 direct_send / offbox_upload / native_mention
+        恒为 False，所有平台都走 LangBot 投递路径。
+        """
+        try:
+            platform = str(event.get_platform_name() or "")
+        except Exception:
+            platform = ""
+        return delivery_target(platform, has_bot=False)
+
+    def _random_client(self) -> RandomMediaClient:
+        """惰性构造随机图客户端；配置在插件加载时读入，改动后重载生效。"""
+        if self._random_media_client is None:
+            self._random_media_client = RandomMediaClient(self._random_settings(), self._get_http)
+        return self._random_media_client
+
+    def _checkin_settings(self) -> dict:
+        """归一化每日签到配置（checkin 组）；实现见 config.loader。"""
+        return checkin_settings(self.config)
+
+    async def _checkin_sender_name(self, event: AstrMessageEvent, limit: int = 16) -> str:
+        """签到者群昵称（薄委托）：委托 services.checkin_identity.checkin_sender_name。"""
+        return await checkin_sender_name(event, limit)
+
+    def _checkin_line(self, name: str, outcome) -> str:
+        """签到信息行：带昵称时「小双 · 连续签到 3 天 · 累计 10 天」。
+
+        卡片页脚专用，所以昵称先过一遍 ``strip_emoji``：``compose_poster`` 本来
+        也会剔除，但那是**整段页脚**统一处理——昵称全是 emoji 时（「🍂🍂」）
+        拼好的 ``· 连续签到 3 天`` 会剩下一个孤零零的分隔符。这里先判定「昵称
+        剥完还有没有可见字」，没有就整段省略；消息文字里的昵称不受影响。
+        """
+        detail = f"连续签到 {outcome.streak} 天 · 累计 {outcome.total} 天"
+        visible = strip_emoji(name).strip(" ·…")
+        return f"{visible} · {detail}" if visible else detail
+
+    def _quote_library(self) -> QuoteLibrary:
+        """惰性构造语句库；文本框留空时读取 quotes.txt，缺失则用内置语句初始化。"""
+        if self._quote_library_cache is None:
+            settings = self._checkin_settings()
+            self._quote_library_cache = QuoteLibrary(
+                os.path.join(self.data_dir, "quotes.txt"),
+                local_text=settings["quote_local_text"],
+                source=settings["quote_source"],
+                api_url=settings["quote_api_url"],
+                json_path=settings["quote_json_path"],
+                headers=settings["quote_api_headers"],
+                timeout=settings["quote_timeout"],
+                http_getter=self._get_http,
+            )
+        return self._quote_library_cache
+
+    @staticmethod
+    def _session_key(event: AstrMessageEvent) -> str:
+        """会话唯一标识，用于隔离 /原图 的图片历史。"""
+        return str(getattr(event, "unified_msg_origin", None) or "default")
+
+    def _remember_sent_message(
+        self,
+        event: AstrMessageEvent,
+        message_id: str,
+        blocks: list[dict],
+        block_index: int | None = None,
+    ) -> None:
+        """把平台回执的消息 ID 与该条消息里的原图一起登记，供 /原图 精确找回。
+
+        只在通道真正拿到回执时调用；没有 message_id 的路径（AstrBot respond
+        stage 代发的标准消息链）不记账，/原图 仍走按名/按内容的旧兜底。
+
+        ``blocks`` 是本次实际发送的块（可能是缩略图/本地卡片 path）；真正要
+        入账的是 ``DeliveryService`` 挂在 event 上的**原图块**。QQ 官方一条
+        media 消息只发一张图，故用 ``block_index`` 取对应原图；OneBot 一条
+        消息可带多图，传 None 记整批。
+        """
+        message_id = str(message_id or "").strip()
+        if not message_id:
+            return
+        record_blocks = getattr(event, "_image_trace_record_blocks", None)
+        if record_blocks:
+            if block_index is None:
+                blocks = record_blocks
+            else:
+                # block_index 是「本批第几张图」（QQ 官方按有图 block 逐张发），
+                # 原图块里可能夹着纯文字条目，先过滤再按同一序号取。
+                record_images = [
+                    item
+                    for item in record_blocks
+                    if item.get("url") or item.get("path")
+                ]
+                if 0 <= block_index < len(record_images):
+                    blocks = [record_images[block_index]]
+        self.sent_messages.remember(self._session_key(event), message_id, blocks)
+
+    def _remember_sent_caption(
+        self, event: AstrMessageEvent, caption: str, blocks: list[dict]
+    ) -> None:
+        """登记「本条消息配文 → 原图」。
+
+        标准消息链由 AstrBot respond stage 代发时插件拿不到 message_id
+        （签到卡片走 native 通道正是这种），但引用消息的 ``Reply.message_str``
+        仍带着发送时的配文；配文命中同样能直接回查，不用哈希。
+        """
+        self.sent_messages.remember_caption(
+            self._session_key(event), caption, blocks
+        )
+
+    def _remember_blocks(self, event: AstrMessageEvent, blocks: list[dict]) -> None:
+        """把本次回传的原图直链记入会话历史，供 /原图 找回。
+
+        /溯源 的哈希与向量两条路径、以及 /随机图 现在都经 _yield_delivery
+        回传（向量命中额外带 mark_compressed=True 生成逐图配文），因此只需在
+        这一个入口收口，避免在各命令里分别维护历史而漏记。
+
+        指向缩略图的直链**一律不入历史**：历史是 /原图 的取值来源，一旦记进
+        缩略图，此后 /原图 只能拿回那张 720px 小图。/随机图 的发送路径本就
+        通过 remember_blocks 传入原图（见 _random_media_delivery），这里是
+        第二道闸，保证任何调用点都不会把替身写进历史。
+
+        但「跳过」不能静默：线上排查「/原图 为什么拿到更早的另一张图」时，
+        这条 INFO 是唯一能证明「本次签到/随机图根本没进历史」的证据。签到这类
+        上游原图直链缺失、只能退到缩略图的场景，已在 `_deliver_checkin` 里先
+        反查回原图再记（见 services/checkin_service.py）。
+        """
+        session = self._session_key(event)
+        for block in blocks:
+            url = str(block.get("url") or "").strip()
+            if not url:
+                continue
+            if is_thumbnail_url(url):
+                logger.info(
+                    "跳过缩略图直链，不计入 /原图 历史"
+                    f"（上游未提供原图直链）: {url}"
+                )
+                continue
+            self.history.remember(
+                session, url, display_name=clean_display_name(block.get("file_name"))
+            )
+
+    def _can_send_via_onebot(self, event: AstrMessageEvent) -> bool:
+        """LangBot 适配层不使用 OneBot 原生直发，恒为 False。"""
+        return False
+
+    def _mention_prefix(self, event: AstrMessageEvent) -> list:
+        """群聊 @ 前缀消息段；委托 delivery.primitives.mention_prefix（平台能力探测仍在 main）。"""
+        return mention_prefix(self, event)
+
+    @staticmethod
+    def _event_already_sent(event: AstrMessageEvent) -> bool:
+        """本次事件是否已经投递过图片（事件级去重盾）。"""
+        return bool(getattr(event, "_image_trace_sent", False))
+
+    @staticmethod
+    def _reset_event_sent(event: AstrMessageEvent) -> None:
+        """复位投递标记，供多图查询在两轮不同图片之间使用。
+
+        去重盾的职责是阻止**同一批图片**在回退路径上重复发送，而不是限制
+        整个事件只能发一次；/溯源 一条消息可带多张图（max_images_per_query），
+        每张图都是独立查询，必须在下一轮开始前复位。
+        """
+        try:
+            event._image_trace_sent = False
+        except AttributeError:  # 少数事件实现带 __slots__，标记失败不影响发送
+            logger.debug("事件对象不支持动态属性，跳过已发送标记复位")
+
+    @staticmethod
+    def _mark_event_sent(event: AstrMessageEvent) -> None:
+        """标记本次事件已投递图片，禁止后续任何回退路径再发一次。"""
+        try:
+            event._image_trace_sent = True
+        except AttributeError:  # 少数事件实现带 __slots__，标记失败不影响发送
+            logger.debug("事件对象不支持动态属性，跳过已发送标记")
+
+    @staticmethod
+    def _defer_event_stop(event: AstrMessageEvent, defer: bool | None = None) -> bool:
+        """多图溯源期间延迟 stop_event，避免管道在首图后中断生成器。
+
+        AstrBot 的调度器一旦发现 event 已 stopped，会停止继续消费当前处理器
+        的异步生成器；而 /溯源 需要按 max_images_per_query 依次处理多张图。
+        故在整轮循环内置位，循环结束由 trace 统一 stop。
+        """
+        if defer is not None:
+            try:
+                event._image_trace_defer_stop = bool(defer)
+            except AttributeError:
+                logger.debug("事件对象不支持动态属性，跳过延迟 stop 标记")
+            return bool(defer)
+        return bool(getattr(event, "_image_trace_defer_stop", False))
+
+    @staticmethod
+    def _vector_caption(block: dict, evidence: CompressionEvidence) -> str:
+        """按压缩证据拼配文。
+
+        只有拿到证据才写「已压缩」：此前按「URL 被改写」推断压缩，而图床在
+        图片不超 max_side、格式不可处理或图像处理不可用时会按 fallback=original
+        原样返回，于是出现「文字说已压缩、用户收到的却是原图」。UNKNOWN 只给
+        一句 /原图 用法提示，ORIGINAL 连提示都不给——发的本来就是原图。
+        """
+        fields = []
+        if evidence is CompressionEvidence.COMPRESSED:
+            fields.append("已压缩，可发送 /原图 获取原图")
+        elif evidence is CompressionEvidence.UNKNOWN:
+            fields.append("可发送 /原图 获取原图")
+        file_name = clean_display_name(block.get("file_name")) or str(
+            block.get("file_name") or ""
+        ).strip()
+        if file_name:
+            fields.append(file_name)
+        fields.extend(str(field) for field in block.get("fields", []) if field)
+        prefix = str(block.get("prefix") or "").strip()
+        caption = " · ".join(fields)
+        return f"{prefix} {caption}".strip() if prefix else caption
+
+    async def _send_prompt(self, event: AstrMessageEvent, text: str) -> bool:
+        """LangBot 统一走消息链回传，提示文本由调用方 yield plain_result 发送。"""
+        return False
+
+    def _mark_compressed_captions(
+        self, blocks: list[dict], evidences: list[CompressionEvidence]
+    ) -> None:
+        """给实测压缩过的块改写配文；委托 delivery.primitives.mark_compressed_captions。"""
+        mark_compressed_captions(self, blocks, evidences)
+
+    async def _load_delivery_bytes(self, block: dict, *, validate: bool = True) -> bytes | None:
+        """取回传要用的图片字节。
+
+        validate=False 供本地压缩路径使用：压缩本身就要完整解码一次，再提前
+        校验等于同一次解码做两遍（实测 4000x3000 JPEG 白花 78ms、外加一次
+        全尺寸位图内存）。压缩失败时调用方再用 image_bytes_ok 判定「图本身
+        坏」还是「这个格式不适合重编码」，坏图仍会被拦下。
+        """
+        url = str(block.get("url") or "")
+        path = str(block.get("path") or "")
+        try:
+            if url:
+                data = await self._download_bytes(url)
+                if validate and not await asyncio.to_thread(image_bytes_ok, data):
+                    return None
+                return data
+            if not path:
+                return None
+            if validate and not await asyncio.to_thread(image_file_ok, path):
+                return None
+            return await asyncio.to_thread(read_bytes, path)
+        except Exception as exc:
+            logger.warning(f"读取回传图片失败: {exc}")
+            return None
+
+    async def _prepare_delivery_blocks(
+        self, blocks: list[dict], *, compress: bool
+    ) -> list[tuple[bytes, bool]] | None:
+        """读取并（可选）压缩待发图片；委托 delivery.primitives.prepare_delivery_blocks。"""
+        mode, max_side, quality, _ = self._delivery_config()
+        return await prepare_delivery_blocks(
+            self, blocks, compress=compress,
+            delivery_config=(mode, max_side, quality),
+            encode_options=encode_options(self.config),
+        )
+
+    @staticmethod
+    def _known_bytes(block: dict) -> int:
+        """命中条目里记录的原图体积（字节）；未知或非法一律返回 0。"""
+        try:
+            value = int(block.get("size_bytes") or 0)
+        except (TypeError, ValueError):
+            return 0
+        return value if value > 0 else 0
+
+    async def _url_delivery_plan(
+        self, image_blocks: list[dict], max_side: int, mode: str,
+        quality: int = 85, scaled_url_style: str = "query",
+    ) -> tuple[list[str], list[CompressionEvidence]]:
+        """生成直链投递计划与压缩证据；委托 delivery.primitives.url_delivery_plan。"""
+        return await url_delivery_plan(
+            self, image_blocks, max_side, mode,
+            quality=quality, scaled_url_style=scaled_url_style,
+            verify_scaled=verify_scaled(self.config),
+        )
+
+    async def _verify_scaled_batch(
+        self, jobs: list[tuple[str, str, int] | None]
+    ) -> dict[int, bool | None]:
+        """并行实测「缩放版是否真的更小」，返回 {下标: 是否更小或 None}。
+
+        已知原图体积（命中条目里的 size_bytes / file_size）时只探缩放版——
+        少一次请求也少一次图床处理；未知时才把原图与缩放版一起并发探。
+        超出总预算仍未返回的探测一律不判定（配文按「说不准」处理），
+        绝不让探测无限期拖住发送。
+        """
+        semaphore = asyncio.Semaphore(PROBE_CONCURRENCY)
+        cache: dict = {}
+
+        async def run(index: int, job: tuple[str, str, int]) -> tuple[int, bool | None]:
+            original, scaled, known = job
+            async with semaphore:
+                if known:
+                    _, scaled_size = await self._probe_url(scaled, cache, allow_range=False)
+                    return index, (
+                        None if scaled_size is None else scaled_size < known
+                    )
+                (_, original_size), (_, scaled_size) = await asyncio.gather(
+                    self._probe_url(original, cache),
+                    self._probe_url(scaled, cache, allow_range=False),
+                )
+                if original_size is None or scaled_size is None:
+                    return index, None
+                return index, scaled_size < original_size
+
+        tasks = [
+            asyncio.create_task(run(index, job))
+            for index, job in enumerate(jobs)
+            if job is not None
+        ]
+        if not tasks:
+            return {}
+        done, pending = await asyncio.wait(tasks, timeout=PLAN_TOTAL_TIMEOUT)
+        for task in pending:
+            task.cancel()
+        if pending:
+            # 取消后回收，避免留下「已取消但仍挂着」的任务对象
+            await asyncio.gather(*pending, return_exceptions=True)
+            logger.warning(
+                f"探测超出 {PLAN_TOTAL_TIMEOUT}s 预算，{len(pending)} 张图的压缩标识按"
+                "「无法判定」处理（不阻塞图片发送）"
+            )
+        result: dict[int, bool | None] = {}
+        for task in done:
+            try:
+                index, value = task.result()
+            except Exception as exc:  # 单张探测失败不影响其余判定
+                logger.debug(f"缩放实测失败: {exc}")
+                continue
+            result[index] = value
+        return result
+
+    async def _yield_delivery(
+        self,
+        event: AstrMessageEvent,
+        header: str,
+        blocks: list[dict],
+        *,
+        mode_override: str | None = None,
+        allow_local_fallback: bool = True,
+        mark_compressed: bool = False,
+        remember_blocks: list[dict] | None = None,
+    ):
+        """统一回传入口（薄委托）。
+
+        去重、建请求、offbox 前置、计划、选通道、执行与记账已整体迁到
+        ``delivery.service.DeliveryService``；这里保持原签名与生成器语义，
+        既有调用点及 ``monkeypatch plugin._xxx`` 的测试继续有效。
+        """
+        await self.delivery.deliver(
+            event,
+            header,
+            blocks,
+            mode_override=mode_override,
+            allow_local_fallback=allow_local_fallback,
+            mark_compressed=mark_compressed,
+            remember_blocks=remember_blocks,
+        )
+        if False:  # pragma: no cover - 保持 async generator 接口（调用方均 async for）
+            yield None
+
+    # ------------------------------------------------------------------
+    # 指令：溯源
+    # ------------------------------------------------------------------
+
+    async def trace(self, event: AstrMessageEvent):
+        """发送或引用一张图片，按当前引擎（hash/vector/auto）找出相似的原图并回传"""
+        async for result in self.controllers.trace.trace(event):
+            yield result
+
+    # ------------------------------------------------------------------
+    # 哈希引擎（原有 pHash 比对逻辑，行为保持不变）
+    # ------------------------------------------------------------------
+
+    def _hash_pool_size(self) -> int:
+        """两条哈希腿的可用条数之和：本地图库 + 图床镜像索引。
+
+        空库提示必须按这个和判定。只看本地图库会在「本地空、图床有」时误报
+        「图库还是空的」，而实际上哈希腿完全可用——用户会被误导去配 scan_dirs。
+        """
+        return self.library.count() + self.remote_hash.count
+
+    def _hash_engine(self) -> HashSearchEngine:
+        """按当前实例状态构造哈希合并引擎（属性动态读取，兼容测试替换）。"""
+        return HashSearchEngine(
+            self.library,
+            self.remote_hash,
+            threshold=self.hash_threshold,
+            top_n=self.top_n,
+            remote_enabled=self.remote_hash_on,
+        )
+
+    def _vector_engine(self) -> VectorSearchEngine:
+        """按当前实例状态构造向量检索适配器（属性动态读取，兼容测试替换）。"""
+        return VectorSearchEngine(self.vector, top_n=self.top_n)
+
+    def _auto_engine(self) -> AutoSearchEngine:
+        """构造 auto 引擎：向量优先，未命中/不可用时回退哈希。"""
+        return AutoSearchEngine(
+            self._vector_engine(),
+            self._hash_engine(),
+            hash_pool_size=self._hash_pool_size,
+            want=max(5, self.top_n),
+        )
+
+    def _merged_hash_candidates(self, phash: str, want: int) -> tuple:
+        """两条腿合并检索（实现已迁到 search.hash_engine，签名与返回不变）。"""
+        result = self._hash_engine().merged_candidates(phash, want)
+        return result.hits, result.candidate_lines
+
+    def _candidate_note(self, match) -> str:
+        """候选行括注（实现已迁到 search.hash_engine，保留同名薄委托）。"""
+        return HashSearchEngine.candidate_note(match)
+
+    async def _trace_hash(self, event: AstrMessageEvent, seg, resolved: ResolvedImage | None=None) -> AsyncGenerator:
+        """哈希检索主流程；委托 services.trace_service.TraceService._trace_hash。"""
+        async for result in self.services.trace._trace_hash(event, seg, resolved):
+            yield result
+
+    async def _hash_outcome_delivery(self, event: AstrMessageEvent, query_path: str, hits: list, candidate_lines: list) -> AsyncGenerator:
+        """哈希命中/未命中的回传；委托 services.trace_service.TraceService._hash_outcome_delivery。"""
+        async for result in self.services.trace._hash_outcome_delivery(event, query_path, hits, candidate_lines):
+            yield result
+
+    async def _hash_hit_result(self, event: AstrMessageEvent, best) -> AsyncGenerator:
+        """哈希命中的单条结果（可含 AI 复核）；委托 services.trace_service.TraceService._hash_hit_result。"""
+        async for result in self.services.trace._hash_hit_result(event, best):
+            yield result
+
+    # ------------------------------------------------------------------
+    # 向量引擎
+    # ------------------------------------------------------------------
+
+    async def _vector_search_one(self, event, seg, resolved: ResolvedImage | None=None):
+        """单图向量检索；委托 services.trace_service.TraceService._vector_search_one。"""
+        return await self.services.trace._vector_search_one(event, seg, resolved)
+
+    async def _trace_vector(self, event: AstrMessageEvent, seg) -> AsyncGenerator:
+        """纯向量检索流程；委托 services.trace_service.TraceService._trace_vector。"""
+        async for result in self.services.trace._trace_vector(event, seg):
+            yield result
+
+    async def _trace_auto(self, event: AstrMessageEvent, seg) -> AsyncGenerator:
+        """向量优先、失败回退哈希的流程；委托 services.trace_service.TraceService._trace_auto。"""
+        async for result in self.services.trace._trace_auto(event, seg):
+            yield result
+
+    async def _vector_hits_delivery(self, event: AstrMessageEvent, hits: list) -> AsyncGenerator:
+        """向量命中的批量回传；委托 services.trace_service.TraceService._vector_hits_delivery。"""
+        async for result in self.services.trace._vector_hits_delivery(event, hits):
+            yield result
+
+    @staticmethod
+    def _is_negative_answer(text: str) -> bool:
+        """判断视觉模型的回答是否定（仅"否"开头不足以覆盖常见措辞）。"""
+        answer = (text or "").strip().lower()
+        if not answer:
+            return False
+        for prefix in ("否", "不是", "不 是", "不同", "不一致", "no", "not", "nope", "different"):
+            if answer.startswith(prefix):
+                return True
+        return False
+
+    async def _ai_verify(self, query_path: str, hits: list) -> list:
+        """用 LangBot 配置的视觉大模型复核候选图是否为同一张图。
+
+        模型由 basic_ai_verify_model（llm-model-selector）指定；未配置或调用
+        失败时静默降级为纯哈希结果。候选之间彼此独立，并发送审。
+        """
+        model_uuid = str(
+            dict_group(self.config, "basic").get("ai_verify_model") or ""
+        ).strip()
+        if not model_uuid:
+            logger.info("未配置 AI 复核模型（basic.ai_verify_model），跳过 AI 复核。")
+            return hits
+
+        from langbot_plugin.api.entities.builtin.provider.message import (
+            ContentElement,
+            Message,
+        )
+
+        def image_element(path: str):
+            with open(path, "rb") as handle:
+                encoded = base64.b64encode(handle.read()).decode("ascii")
+            return ContentElement.from_image_base64(encoded)
+
+        async def verify(cand):
+            """返回保留的候选；被否决时返回 None。"""
+            cand_path = ""
+            if cand.file_path and os.path.isfile(cand.file_path):
+                cand_path = cand.file_path
+            if not cand_path:
+                return cand  # 候选无本地文件，无法复核，保留哈希结论
+            try:
+                message = Message(
+                    role="user",
+                    content=[
+                        ContentElement.from_text(
+                            "请判断这两张图片是否为同一张图片（允许压缩、缩放、裁剪、"
+                            "加水印等差异）。只回答：是、否、不确定。"
+                        ),
+                        image_element(cand_path),
+                        image_element(query_path),
+                    ],
+                )
+                response = await self.plugin.invoke_llm(
+                    llm_model_uuid=model_uuid,
+                    messages=[message],
+                )
+                answer = ""
+                content = getattr(response, "content", "")
+                if isinstance(content, str):
+                    answer = content.strip()
+                elif isinstance(content, list):
+                    answer = "".join(
+                        str(getattr(part, "text", "") or "") for part in content
+                    ).strip()
+                logger.debug(f"AI 复核 #{cand.id} -> {answer}")
+                return None if self._is_negative_answer(answer) else cand
+            except Exception as e:
+                logger.warning(f"AI 复核失败，保留候选 #{cand.id}: {e}")
+                return cand
+
+        results = await asyncio.gather(
+            *(verify(cand) for cand in hits[:AI_VERIFY_MAX_CANDIDATES])
+        )
+        # 不能回退为未复核的 hits：候选被全部否决时应当报告未命中
+        return [cand for cand in results if cand is not None]
+
+    # ------------------------------------------------------------------
+    # 指令：登记原图
+    # ------------------------------------------------------------------
+
+    async def register_image(self, event: AstrMessageEvent):
+        """将消息或引用中的图片作为原图登记入库（默认仅管理员）"""
+        async for result in self.controllers.register.register_image(event):
+            yield result
+
+    @staticmethod
+    def _dup_message(dup) -> str:
+        """重复登记的提示文案（带原条目编号与备注）；查重由 RegisterController 完成。"""
+        note = f"，备注：{dup['note']}" if dup["note"] else ""
+        return f"该图片已登记过（#{dup['id']}{note}）。"
+
+    @staticmethod
+    def _strip_command(message_str: str, keywords: tuple[str, ...]) -> str:
+        """取指令关键词之后的内容作为备注。"""
+        text = (message_str or "").strip()
+        for kw in keywords:
+            idx = text.find(kw)
+            if idx != -1:
+                return text[idx + len(kw) :].strip()
+        return text
+
+    # ------------------------------------------------------------------
+    # 指令：状态 / 重扫 / 删除 / 帮助
+    # ------------------------------------------------------------------
+
+    async def status(self, event: AstrMessageEvent):
+        """查看图库统计与插件配置摘要"""
+        async for result in self.controllers.trace.status(event):
+            yield result
+
+    async def nickname_diag(self, event: AstrMessageEvent):
+        """诊断当前会话能否取到 QQ 群昵称（管理员）"""
+        async for result in self.controllers.admin.nickname_diag(event):
+            yield result
+
+    def _remote_hash_line(self) -> str:
+        """/溯源状态 的图床哈希索引一行。
+
+        排查「为什么图床的图哈希查不到」时，这一行就能区分三种成因：
+        开关没开 / 拉取失败（条数 0）/ 拉到了但被大量跳过（skipped 偏高）。
+        """
+        if not self.remote_hash_on():
+            reason = (
+                "未配置 Qdrant（vector_search.qdrant_url）"
+                if not getattr(self.vector, "qdrant_ready", False)
+                else "已关闭"
+            )
+            return f"· 图床哈希索引：{reason}"
+        info = self.remote_hash.stats()
+        if not info["count"]:
+            return "· 图床哈希索引：空（拉取中或拉取失败，详情见机器人日志）"
+        text = f"· 图床哈希索引：{info['count']} 条可用"
+        if info["skipped"]:
+            text += f"，跳过 {info['skipped']} 条（格式错误/退化图/无直链）"
+        if info["built_at"]:
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(info["built_at"]))
+            text += f"（建于 {stamp}）"
+        return text
+
+    @staticmethod
+    def _collect_image_files(dirs: list) -> tuple:
+        """递归收集目录下的图片文件（同步、耗时，调用方需放到线程里执行）。
+
+        返回 (文件列表, 成功遍历的目录列表)：遍历报错的目录（如网络盘
+        掉线）会被跳过并记日志，不进入成功集合，从而不影响 prune 的
+        清理范围判定。
+        """
+        files: list = []
+        ok_dirs: list = []
+        for d in dirs:
+            errors: list = []
+
+            def _onerror(err, errors=errors):
+                errors.append(err)
+
+            for root, _sub, names in os.walk(d, onerror=_onerror):
+                for name in names:
+                    if os.path.splitext(name)[1].lower() in IMAGE_EXTS:
+                        files.append(os.path.abspath(os.path.join(root, name)))
+            if errors:
+                logger.warning(f"扫描目录 {d} 时出错（已跳过该目录的失效清理）: {errors[0]}")
+            else:
+                ok_dirs.append(d)
+        return files, ok_dirs
+
+    async def rescan(self, event: AstrMessageEvent):
+        """扫描配置的本地图库目录，建立/更新索引（管理员）"""
+        async for result in self.controllers.admin.rescan(event):
+            yield result
+
+    async def delete_entry(self, event: AstrMessageEvent, entry_id: int):
+        """按编号删除图库条目（管理员）"""
+        async for result in self.controllers.admin.delete_entry(event, entry_id):
+            yield result
+
+    def _remove_local_copy(self, row) -> None:
+        """删除登记流程产生的本地副本（仅限插件 images/ 目录内，绝不碰扫描目录的原图）。"""
+        if row["source"] != "register":
+            return
+        self._remove_local_path_if_owned(row["file_path"] or "")
+
+    def _remove_local_path_if_owned(self, path: str) -> None:
+        """仅删除插件 images 目录内的本地副本。"""
+        if not path:
+            return
+        real = os.path.abspath(path)
+        images_root = os.path.abspath(self.storage.local_dir)
+        try:
+            inside = os.path.commonpath([real, images_root]) == images_root
+        except ValueError:
+            inside = False
+        if inside and os.path.isfile(real):
+            self._remove_quiet(real)
+
+    async def _cleanup_stored(self, stored) -> None:
+        """补偿清理本次上传但未落入图库的远端对象/本地副本。"""
+        if stored is None:
+            return
+        if stored.url:
+            try:
+                await self.storage.active.delete(stored.url)
+            except Exception as e:
+                logger.warning(f"补偿删除远端对象失败: {e}")
+        if stored.file_path:
+            try:
+                self._remove_local_path_if_owned(stored.file_path)
+            except Exception as e:
+                logger.warning(f"补偿删除本地副本失败: {e}")
+
+    async def trace_help(self, event: AstrMessageEvent):
+        """图片溯源插件使用帮助"""
+        async for result in self.controllers.trace.trace_help(event):
+            yield result
+
+    def _usage(self) -> str:
+        """`/溯源帮助` 的纯文本说明；内容随已注册指令同步维护。"""
+        return (
+            "🔍 图片溯源使用说明\n"
+            "· /溯源 —— 与图片同条消息发送，或引用一张图片发送，自动在图库中寻找原图\n"
+            "· /登记原图 [备注] —— 将图片作为原图登记入库（默认仅管理员）\n"
+            "· /溯源状态 —— 查看图库统计\n"
+            "· /溯源昵称 —— 诊断当前群能否取到群昵称（管理员）\n"
+            "· /溯源重扫 [force] —— 扫描本地图库目录建立索引（管理员）\n"
+            "· /溯源删除 <编号> —— 删除图库条目（管理员）\n"
+            "· /随机图 [目录] —— 从图床随机取一张图片并回传\n"
+            "· /随机视频 [目录] —— 从图床随机取一个视频并回传\n"
+            "· /签到 —— 每日签到领取一张带边框的卡片（每天首次计入天数，同日重复只换图不涨天数，可 /打卡）；"
+            "checkin.mode=weibo 时改为“微博文案 + 对应图库图片”，卡片显示博主与发博日期；"
+            "checkin.show_quote=false 时只发美图 + 签到信息，checkin.show_sender 控制是否带签到者群昵称（取不到回退 QQ 昵称）\n"
+            "· /签到文案导入 —— 管理员：把微博文案 CSV/MD 作为附件发送，导入插件数据目录\n"
+            "· /原图 [文件名] —— 取原图：带文件名时直接到图床按名取（无需先回传），"
+            "不带文件名取本会话最近回传的原图\n"
+            "· /原图修复 —— 清理会话历史里带配文前缀（🖼️ / 🎬 / 序号）的旧记录\n"
+            "· /溯源帮助 —— 显示本说明\n"
+            "检索引擎：auto=向量优先（未命中/不可用自动回退哈希）；hash/vector 可在插件配置 search_engine 切换。\n"
+            "提示：哈希阈值、向量阈值与模型、图床接口、随机图接口等均可在 WebUI 插件配置中调整。"
+        )
+
+    # ------------------------------------------------------------------
+    # 指令：随机图 / 随机视频 / 原图（CloudFlare-ImgBed 随机图接口）
+    # ------------------------------------------------------------------
+
+    async def random_image(self, event: AstrMessageEvent):
+        """从图床随机取一张图片并回传（可带目录，如 /随机图 风景）"""
+        async for result in self.controllers.random.random_image(event):
+            yield result
+
+    async def random_video(self, event: AstrMessageEvent):
+        """从图床随机取一个视频并回传（可带目录，如 /随机视频 风景）"""
+        async for result in self.controllers.random.random_video(event):
+            yield result
+
+    async def checkin(self, event: AstrMessageEvent):
+        """每日签到，领取一张带边框与随机语句的随机缩略图"""
+        async for result in self.controllers.checkin.checkin(event):
+            yield result
+
+    @staticmethod
+    def _first_file_segment(event: AstrMessageEvent):
+        """取本条消息或引用消息里的第一个文件段；旧版本没有 File 时返回 None。"""
+        file_type = getattr(Comp, "File", None)
+        if not isinstance(file_type, type):
+            return None
+        reply_type = getattr(Comp, "Reply", None)
+        for seg in getattr(event.message_obj, "message", None) or []:
+            if isinstance(seg, file_type):
+                return seg
+            if reply_type is not None and isinstance(seg, reply_type):
+                for sub in getattr(seg, "chain", None) or []:
+                    if isinstance(sub, file_type):
+                        return sub
+        return None
+
+    async def checkin_import(self, event: AstrMessageEvent):
+        """管理员：导入微博文案 CSV/MD 到插件数据目录。"""
+        async for result in self.controllers.checkin.checkin_import(event):
+            yield result
+
+    def _imgbed_base(self) -> str:
+        """/原图 直查用的图床站点地址（取第一个配置完整的）。
+
+        CloudFlare-ImgBed 图床配置与本插件登记原图同站点，最权威；其次是
+        随机图接口用的站点地址（同一台图床的另一处配置）。都没有时返回空串，
+        由调用方给出「未配置图床站点」的提示，而不是拼一条必然 404 的链接。
+        """
+        bed = dict_group(self.config, "image_bed")
+        if str(bed.get("mode") or "").strip() == MODE_CFB:
+            base = str(bed.get("cfi_base_url") or "").strip().rstrip("/")
+            if base.lower().startswith(("http://", "https://")):
+                return base
+        base = str(dict_group(self.config, "random_media").get("base_url") or "").strip().rstrip("/")
+        return base if base.lower().startswith(("http://", "https://")) else ""
+
+    @classmethod
+    def _quoted_message_id(cls, event: AstrMessageEvent) -> str:
+        """取被引用消息的 ID（`Comp.Reply.id`），用于查发送记录。
+
+        引用消息的图片段只有「图长什么样」，没有「这条消息是哪次发送」的
+        信息；`Reply.id` 才是指向机器人那条消息的唯一键。
+        """
+        for seg in event.message_obj.message or []:
+            if not isinstance(seg, Comp.Reply):
+                continue
+            message_id = str(getattr(seg, "id", "") or "").strip()
+            if message_id:
+                return message_id
+        return ""
+
+    @classmethod
+    def _quoted_message_text(cls, event: AstrMessageEvent) -> str:
+        """取被引用消息的纯文本（`Comp.Reply.message_str`），用于配文回查。"""
+        for seg in event.message_obj.message or []:
+            if not isinstance(seg, Comp.Reply):
+                continue
+            text = str(getattr(seg, "message_str", "") or "").strip()
+            if text:
+                return text
+        return ""
+
+    @classmethod
+    def _quoted_image_segments(cls, event: AstrMessageEvent) -> list:
+        """取被引用消息链里的图片段（只读 `Reply.chain`，保持原始顺序）。"""
+        segments: list = []
+        for seg in event.message_obj.message or []:
+            if not isinstance(seg, Comp.Reply):
+                continue
+            for sub in getattr(seg, "chain", None) or []:
+                if isinstance(sub, Comp.Image):
+                    segments.append(sub)
+        return segments
+
+    @classmethod
+    def _quoted_image_candidates(cls, event: AstrMessageEvent) -> list[str]:
+        """取被引用消息链里的图片原始直链/文件名（只读 `Reply.chain`）。
+
+        与 `_first_image_candidate` 的分工：那个把本条消息与被引用消息混在一起，
+        只适合「历史为空时随便找一张图」的兜底；`/原图` 必须区分两者——用户
+        引用了一张图时，目标应当是那张引用图，而不是本条消息或群历史里的图。
+
+        同一图片段同时带 `url` 与 `file` 时两个都返回（顺序 url → file）：QQ 等
+        平台常把 `url` 转存到自己的 CDN、只把可用的裸文件名留在 `file`，调用方
+        需要对两个候选都试一次才能覆盖这种形态。
+        """
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for sub in cls._quoted_image_segments(event):
+            for field in ("url", "file"):
+                raw = str(getattr(sub, field, None) or "").strip()
+                if not raw or not media_filename(raw) or raw in seen:
+                    continue
+                seen.add(raw)
+                candidates.append(raw)
+        return candidates
+
+    @classmethod
+    def _first_image_candidate(cls, event: AstrMessageEvent) -> str:
+        """从本条消息/被引用消息的图片段里取一个**原始**文件名或直链。
+
+        这里**不做任何清洗**，原样返回。这一点是必须的——调用方要先用
+        is_thumbnail_url 判定它是否指向缩略图，而那个判据依赖路径里的
+        `thumbnails/` 段；若先清洗成"裸文件名"，路径信息就丢了，判定会失效
+        （实测：清洗后的名字 is_thumbnail_url 返回 False，于是缩略图检查形同
+        虚设）。需要干净展示名时由调用方再走 clean_display_name。
+
+        取不到返回空串。
+        """
+        for seg in cls._extract_images(event):
+            for candidate in (getattr(seg, "url", None), getattr(seg, "file", None)):
+                raw = str(candidate or "").strip()
+                if raw and media_filename(raw):
+                    return raw
+        return ""
+
+    @staticmethod
+    def _original_usage() -> str:
+        """`/原图` 在历史为空时的提示，顺带说明「按文件名直取」的用法。"""
+        return (
+            "本会话还没有回传过图片。/原图 也可直接按文件名到图床取原图：\n"
+            "· /原图 文件名 —— 直接把图床里的原图取回来（无需先回传）\n"
+            "· /原图 —— 取本会话最近回传过的图片的原图\n"
+            "· 引用一张图发送 /原图 —— 优先按发图时的发送记录精确取回"
+            "（消息 ID，或拿不到 ID 时按配文）；没有记录（旧消息或重启后）"
+            "时按文件名反查，文件名是平台临时名（如 media_image_…）时"
+            "再按图片内容做哈希兜底"
+        )
+
+    async def _reverse_original(self, fetch, *, action: str, level: str='warning') -> tuple[str, str]:
+        """执行一次反查并把失败转成 (文案, 日志级别)；委托 services.original_service.OriginalService._reverse_original。"""
+        return await self.services.original._reverse_original(fetch, action=action, level=level)
+
+    async def _original_from_thumbnail(self, thumb_ref: str) -> tuple[str, str]:
+        """缩略图直链 → 原图直链；委托 services.original_service.OriginalService._original_from_thumbnail。"""
+        return await self.services.original._original_from_thumbnail(thumb_ref)
+
+    async def _original_from_quoted_image(self, seg) -> tuple[str, str]:
+        """按引用图内容做哈希反查；委托 services.original_service.OriginalService._original_from_quoted_image。"""
+        return await self.services.original._original_from_quoted_image(seg)
+
+    async def _original_from_thumb_name(self, name: str) -> tuple[str, str]:
+        """按缩略图文件名反查原图；委托 services.original_service.OriginalService._original_from_thumb_name。"""
+        return await self.services.original._original_from_thumb_name(name)
+
+    async def _lookup_imgbed_file(self, name: str, *, quoted: str='') -> tuple[str, str, str]:
+        """按文件名到图床/索引取权威直链；委托 services.original_service.OriginalService._lookup_imgbed_file。"""
+        return await self.services.original._lookup_imgbed_file(name, quoted=quoted)
+
+    async def _file_name_matches(self, name: str) -> int | None:
+        """Qdrant 中同名文件的匹配数；委托 services.original_service.OriginalService._file_name_matches。"""
+        return await self.services.original._file_name_matches(name)
+
+    async def _original_by_name(self, name: str) -> tuple[str, str]:
+        """按裸文件名拼接图床直链并探测；委托 services.original_service.OriginalService._original_by_name。"""
+        return await self.services.original._original_by_name(name)
+
+    async def original_repair(self, event: AstrMessageEvent):
+        """清理会话历史里带配文前缀/装饰的脏键（1.6.1 前的旧数据）。
+
+        为什么需要这个命令：1.6.1 之前 `_remember_blocks` 会把配文前缀
+        （`🖼️ `、`🎬 `、多图的 `1. `）连同文件名一起登记进历史。于是
+
+            引用那条带前缀的消息发 /原图 → 历史/引用图里取到的名字自带前缀
+            → 拼成 /file/🖼️%20【…】 → 必然 404
+            → 提示文案里再复述一遍带前缀的名字，用户完全看不出问题在哪儿
+
+        清洗逻辑现在已修（见 random_media.clean_display_name），**新写入的键是
+        干净的**；但旧键是纯内存 LRU，不会自己消失——只在进程重启或该会话累积
+        到上限被淘汰时才可能挤掉。故给一个显式入口。
+
+        只管历史，**不动图床**：前缀从来不是图床里的真实文件，脏的只是本地键。
+        """
+        async for result in self.controllers.original.original_repair(event):
+            yield result
+
+    def _repair_history_keys(self) -> int:
+        """把会话历史里带装饰前缀的键改名成干净形态；返回处理条数。
+
+        做的是**改名而非删除**：URL 是好的，脏的只是键。直接删会让用户白白
+        丢掉一条本来可用的历史，改名则让它立刻变成可命中的干净键。改名与
+        LRU 归位由 MediaHistory.repair_keys 统一处理（不再访问其私有结构）。
+        """
+        return self.history.repair_keys(clean_display_name)
+
+    async def original_image(self, event: AstrMessageEvent):
+        """重发最近回传过的图片的原图；也可直接按文件名到图床取（/原图 风景.jpg）"""
+        async for result in self.controllers.original.original_image(event):
+            yield result
+
+    async def _random_media_delivery(self, event: AstrMessageEvent, directory, content_type: str, settings: dict):
+        """随机图/视频的取图与回传；委托 services.random_service.RandomService._random_media_delivery。"""
+        async for result in self.services.random._random_media_delivery(event, directory, content_type, settings):
+            yield result
+
+    async def _random_image_candidate(self, directory, settings: dict, *, thumbnail: bool | None=None) -> tuple[str, str, str]:
+        """取一张随机图的 (直链, 文件名, 类型)；委托 services.random_service.RandomService._random_image_candidate。"""
+        return await self.services.random._random_image_candidate(directory, settings, thumbnail=thumbnail)
+
+    async def _random_image_from_media(self, media_url: str, settings: dict, *, thumbnail: bool | None=None) -> tuple[str, str, str]:
+        """把随机接口返回的媒体项解析成可发送候选；委托 services.random_service.RandomService._random_image_from_media。"""
+        return await self.services.random._random_image_from_media(media_url, settings, thumbnail=thumbnail)
+
+    # ------------------------------------------------------------------
+    # 指令：每日签到（随机图 + 边框语句卡片，取图/呈现各有一档开关）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _write_bytes(path: str, data: bytes) -> None:
+        """写临时文件；委托 services.checkin_render.CheckinRenderService.write_bytes。"""
+        CheckinRenderService.write_bytes(path, data)
+
+    async def _checkin_card_path(
+        self,
+        image_url: str,
+        quote: str,
+        footer: str,
+        settings: dict,
+        *,
+        quote_max_lines: int = 3,
+    ) -> str | None:
+        """下载图片 → 合成卡片 → 落临时文件；委托 CheckinRenderService.card_path。"""
+        return await self.services.checkin_render.card_path(
+            image_url,
+            quote,
+            footer,
+            settings,
+            quote_max_lines=quote_max_lines,
+        )
+
+    async def _checkin_card_source(
+        self, send_url: str, original_url: str, settings: dict
+    ) -> str:
+        """卡片合成专用图源；委托 CheckinRenderService.card_source。"""
+        return await self.services.checkin_render.card_source(
+            send_url,
+            original_url,
+            settings,
+            random_settings=self._random_settings(),
+        )
+
+    # ------------------------------------------------------------------
+    # 微博签到：离线映射表（签到只读本地 JSON，不请求微博、不算 pHash）
+    # ------------------------------------------------------------------
+
+    def _weibo_map_path(self) -> str:
+        """微博映射表路径；委托 services.weibo_service.WeiboService.map_path。"""
+        return self.services.weibo.map_path()
+
+    def _weibo_signature_sync(self) -> tuple:
+        """映射表 + 源文件 mtime 组合；委托 WeiboService.signature_sync。"""
+        return self.services.weibo.signature_sync()
+
+    def _load_weibo_pool_sync(self) -> tuple[list, dict]:
+        """读取映射表并合并源文件；委托 WeiboService.load_pool_sync。"""
+        return self.services.weibo.load_pool_sync()
+
+    async def _weibo_posts(self) -> tuple[list, dict]:
+        """签到热路径的文案池；委托 WeiboService.posts。"""
+        return await self.services.weibo.posts()
+
+    async def _weibo_status_line(self) -> str:
+        """`/溯源状态` 的签到模式一行；委托 WeiboService.status_line。"""
+        return await self.services.weibo.status_line(self._checkin_settings())
+
+    def _weibo_thumb_path(self, file_name: str) -> str:
+        """本地预缓存缩略图路径；委托 WeiboService.thumb_path。"""
+        return self.services.weibo.thumb_path(file_name)
+
+    async def _weibo_candidate(self, random_settings: dict, *, image_mode: str = "thumbnail"):
+        """取一条微博及其图库图片；委托 WeiboService.candidate。"""
+        return await self.services.weibo.candidate(
+            random_settings, image_mode=image_mode
+        )
+
+    async def _checkin_flow(self, event: AstrMessageEvent):
+        """`/签到` 完整流程；委托 services.checkin_service.CheckinService._checkin_flow。"""
+        async for result in self.services.checkin._checkin_flow(event):
+            yield result
+
+    @staticmethod
+    def _bed_file_id(url: str) -> str:
+        """从图床直链里取出文件 id（即 S3 对象键）。
+
+        图床直链形如 `{base}/file/{id}`，id 可能含中文与 `@`/`#`（故 URL 里是
+        百分号编码的），必须 unquote 还原成原始键才能算出同一个点 id。取不到
+        返回空串，由调用方按「无替身」处理。
+        """
+        path = urlparse(str(url or "")).path
+        marker = "/file/"
+        index = path.find(marker)
+        if index < 0:
+            return ""
+        return unquote(path[index + len(marker) :]).strip()
+
+    async def _random_send_url(
+        self, media_url: str, settings: dict, *, thumbnail: bool | None = None
+    ) -> str:
+        """把随机到的原图换成它的缩略图直链；取不到替身就原样返回原图。
+
+        缩略图与原图落在同一个 Qdrant 点上（点 id = UUID5(原图 id)），所以只要
+        随机到的是内容目录里的原图，就能按 id 查出它的 thumb_url——不需要映射表，
+        也不能靠文件名（图床给缩略图改过名）。整条链路都失败时静默退回原图：
+        替身只是提速手段，绝不能因为它缺席而让 /随机图 发不出图。
+
+        thumbnail 是「这次要发哪一张」的显式口径：
+        - None（默认）= 按 random_media.send_thumbnail，/随机图、/随机视频 走这条；
+        - True/False = 调用方自带口径，/签到 用 checkin.image_mode 传进来。
+        两条链路共用同一段反查，但判定来源各自独立，互不覆盖。
+        """
+        if thumbnail is None:
+            thumbnail = bool(settings.get("send_thumbnail", True))
+        if not thumbnail:
+            return media_url
+        file_id = self._bed_file_id(media_url)
+        if not file_id:
+            return media_url
+        if not self.vector.qdrant_ready:
+            # 向量库没配好就无从查替身；这不是错误，直接发原图
+            return media_url
+        try:
+            thumb = await self.vector.thumb_url_for(file_id)
+        except Exception as exc:  # thumb_url_for 已兜错，这里再保一层
+            logger.warning(f"查询缩略图失败，改发原图: {exc}")
+            return media_url
+        if not thumb:
+            logger.debug(f"该图无缩略图替身，按原图发送: {file_id}")
+            return media_url
+        logger.debug(f"随机图改发缩略图替身: {file_id} -> {thumb}")
+        lan_hosts = self._lan_url_hosts(settings)
+        if lan_hosts:
+            # Qdrant 登记的 thumb_url 是公网直链，内网直连模式下改写为内网源
+            thumb = swap_url_origin(thumb, str(settings.get("lan_base_url") or ""), lan_hosts)
+        return thumb
+
+    @staticmethod
+    def _random_caption(
+        media_url: str, kind: str, settings: dict, *, display_name: str = ""
+    ) -> str:
+        """随机媒体回传文案；show_file_info 关闭或取不到文件名时用固定文案。
+
+        文件名一律经 clean_display_name 清洗：图床给缩略图改名时会前置毫秒
+        时间戳（`1789658616018_【微博_…】.jpg`），这个前缀对用户毫无意义，
+        纯属噪声，绝不能出现在配文里。清洗只做「去时间戳前缀」这一步确定的
+        处理，不猜测、不改写其余内容。
+
+        display_name 供调用方传入**更权威**的名字（如反查回原图时取自 Qdrant
+        payload.file_name 的原始名）。它的价值在于缩略图名的 `@`→`_` 是**不可逆**
+        的，光靠清洗缩略图名永远还原不出真名；有 payload 真名时优先用它。
+        """
+        label = "图片" if kind == "image" else "视频"
+        fallback = f"随机{label}发送成功"
+        if not settings.get("show_file_info", True):
+            return fallback
+        filename = str(display_name or "").strip() or clean_display_name(media_url)
+        if not filename:
+            return fallback
+        icon = "🖼️" if kind == "image" else "🎬"
+        return f"{icon} {filename}"
+
+    async def send_random_media(
+        self,
+        event: AstrMessageEvent,
+        directory: str | None = None,
+        content_type: str | None = None,
+    ):
+        """发送随机图片或视频。
+
+        当用户请求随机图片或视频时使用此工具。
+
+        Args:
+            directory(string): 目录路径，指定从哪个目录获取随机媒体，可选。
+            content_type(string): 内容类型，可选值为 image 或 video，可选。
+        """
+        async for result in self.controllers.random.send_random_media(
+            event, directory, content_type
+        ):
+            yield result
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+
+    async def _stop_remote_hash_refresh(self, errors: list) -> None:
+        """停掉后台刷新任务，避免卸载后任务还在写缓存文件。
+
+        取消防抖：后台任务可能正卡在 47 页翻页中间，直接 await 会拖慢卸载；
+        给 5 秒宽限，超时就放弃等待（任务自身会在下一轮 await 点收到取消）。
+        """
+        task = self._remote_hash_task
+        self._remote_hash_task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        except (asyncio.CancelledError, TimeoutError):
+            pass
+        except Exception as e:
+            errors.append(f"图床哈希刷新任务: {e}")
+
+    async def initialize(self) -> None:
+        """LangBot 在插件初始化（事件循环已运行）时调用；此时才可创建后台任务。
+
+        图床哈希索引的刷新必须在这里启动，不能在 __init__：那会儿还没有运行中
+        的事件循环，asyncio.create_task 会直接抛错。缓存缺失或超过
+        remote_hash_ttl 时才刷新；缓存新鲜则跳过，避免每次重启都翻一遍全量
+        Qdrant。
+        """
+        # 提前注册内网直连主机白名单：/原图 可能先于任何随机图命令运行，
+        # 而它要取的直链可能是历史里记下的内网地址
+        self._random_settings()
+        self._maybe_start_remote_hash_refresh()
+
+    async def terminate(self):
+        errors: list[str] = []
+        # 本实例的内网直连白名单随插件卸载清空（模块级全局已不再被本实例使用）
+        self._allowed_private_hosts.clear()
+        await self._stop_remote_hash_refresh(errors)
+        if self._http is not None:
+            try:
+                await self._http.close()
+            except Exception as e:
+                errors.append(f"HTTP 会话: {e}")
+        try:
+            await self.storage.close()
+        except Exception as e:
+            errors.append(f"图床客户端: {e}")
+        try:
+            self._cleanup_tmp()
+        except Exception as e:
+            errors.append(f"临时文件: {e}")
+        try:
+            self.library.close()
+        except Exception as e:
+            errors.append(f"图库数据库: {e}")
+        if self.checkin_store is not None:
+            try:
+                self.checkin_store.close()
+            except Exception as e:
+                errors.append(f"签到数据库: {e}")
+        try:
+            self.sent_messages.close()
+        except Exception as e:
+            errors.append(f"发送记录: {e}")
+        if errors:
+            logger.error("图片溯源插件卸载时部分资源清理失败: " + "；".join(errors))
+        logger.info("图片溯源插件已卸载。")

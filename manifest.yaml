@@ -1,0 +1,1172 @@
+apiVersion: v1
+kind: Plugin
+metadata:
+  author: diyushuang
+  name: image-trace
+  repository: https://github.com/diyushuang/langbot_plugin_image_trace
+  version: 1.0.0
+  icon: assets/icon.png
+  description:
+    en_US: 'Trace forwarded images back to their originals in group chats: pHash +
+      Qdrant multimodal vector dual engine, image-bed/bucket registration, /original
+      retrieval, random media, daily check-in and LLM tool.'
+    zh_Hans: 群聊发图溯源：pHash + Qdrant 多模态向量双引擎找回原图，支持图床/储存桶登记、/原图 直取、随机图/视频、每日签到与 LLM
+      工具 sendRandomMedia。
+  label:
+    en_US: Image Trace
+    zh_Hans: 图片溯源
+  compatibility:
+    langbot:
+      min: '4.12.0'
+  license: AGPL-3.0
+spec:
+  permissions:
+    capabilities:
+    - bot.message.send
+    - models.invoke
+    workspace_operations: []
+  config:
+  - name: basic_data_dir
+    type: string
+    label:
+      en_US: Data directory
+      zh_Hans: 数据目录（绝对路径）
+    description:
+      en_US: Directory for library.db, checkin.db, sent_messages.json, tmp and weibo
+        cache. Leave empty to use ~/.langbot_plugin_image_trace
+      zh_Hans: 存放 library.db、checkin.db、sent_messages.json、临时文件与微博缓存。留空使用用户目录下的 ~/.langbot_plugin_image_trace
+    default: ''
+    required: false
+  - name: basic_command_prefix
+    type: string
+    label:
+      en_US: Command prefix
+      zh_Hans: 指令前缀
+    description:
+      en_US: Prefix used to trigger plugin commands, e.g. /
+      zh_Hans: 触发插件指令的前缀，默认 /（如 /溯源、/随机图）
+    default: /
+    required: false
+  - name: basic_admin_ids
+    type: array[string]
+    label:
+      en_US: Admin user IDs
+      zh_Hans: 管理员用户 ID 列表
+    description:
+      en_US: Sender IDs allowed to run admin commands (in addition to group owner/admin
+        roles)
+      zh_Hans: 允许执行管理员指令的发送者 ID（群主/管理员角色默认可用）
+    default: []
+    required: false
+  - name: basic_ai_verify_model
+    type: llm-model-selector
+    label:
+      en_US: AI verify vision model
+      zh_Hans: AI 视觉复核模型
+    description:
+      en_US: Vision-capable LLM used when basic_ai_verify is enabled
+      zh_Hans: 开启 AI 视觉复核时使用的多模态模型（需支持图片输入）
+    required: false
+  - name: basic_search_engine
+    label:
+      en_US: Basic · search_engine
+      zh_Hans: 基础设置 · 检索引擎
+    description:
+      en_US: auto=向量优先、不可用时回退哈希；hash=只用本地 pHash；vector=只用向量库。
+      zh_Hans: auto=向量优先、不可用时回退哈希；hash=只用本地 pHash；vector=只用向量库。
+    type: select
+    options:
+    - name: auto
+      label:
+        en_US: auto
+        zh_Hans: auto
+    - name: vector
+      label:
+        en_US: vector
+        zh_Hans: vector
+    - name: hash
+      label:
+        en_US: hash
+        zh_Hans: hash
+    default: auto
+  - name: basic_scan_dirs
+    label:
+      en_US: Basic · scan_dirs
+      zh_Hans: 基础设置 · 本地图库目录
+    description:
+      en_US: 每行一个绝对路径。/溯源重扫 按此扫描；留空则只用图床哈希索引。
+      zh_Hans: 每行一个绝对路径。/溯源重扫 按此扫描；留空则只用图床哈希索引。
+    type: array[string]
+    default: []
+  - name: basic_hash_similarity_threshold
+    label:
+      en_US: Basic · hash_similarity_threshold
+      zh_Hans: 基础设置 · 哈希命中阈值（0~1）
+    description:
+      en_US: 相似度 = 1 − 汉明距离/总位数，达到该值才判命中。默认 0.85 对应 hash_size=16。
+      zh_Hans: 相似度 = 1 − 汉明距离/总位数，达到该值才判命中。默认 0.85 对应 hash_size=16。
+    type: float
+    default: 0.85
+  - name: basic_ai_verify
+    label:
+      en_US: Basic · ai_verify
+      zh_Hans: 基础设置 · AI 视觉复核
+    description:
+      en_US: 命中后用当前会话的视觉大模型复核，减少误报；每张候选多一次模型调用。
+      zh_Hans: 命中后用当前会话的视觉大模型复核，减少误报；每张候选多一次模型调用。
+    type: boolean
+    default: false
+  - name: basic_register_admin_only
+    label:
+      en_US: Basic · register_admin_only
+      zh_Hans: 基础设置 · 仅管理员可登记原图
+    description:
+      en_US: 开启后只有管理员能执行 /登记原图；/溯源重扫、/溯源删除 始终仅管理员可用。
+      zh_Hans: 开启后只有管理员能执行 /登记原图；/溯源重扫、/溯源删除 始终仅管理员可用。
+    type: boolean
+    default: true
+  - name: basic_max_images_per_query
+    label:
+      en_US: Basic · max_images_per_query
+      zh_Hans: 基础设置 · 单次溯源最多处理图片数
+    description:
+      en_US: 一条消息带多张图时按此截断，范围 1~10。
+      zh_Hans: 一条消息带多张图时按此截断，范围 1~10。
+    type: integer
+    default: 3
+  - name: basic_hash_size
+    label:
+      en_US: Basic · hash_size
+      zh_Hans: 基础设置 · 感知哈希精度
+    description:
+      en_US: 16→256bit。须为 4 的倍数；修改后需 /溯源重扫 force 重建索引。
+      zh_Hans: 16→256bit。须为 4 的倍数；修改后需 /溯源重扫 force 重建索引。
+    type: integer
+    default: 16
+  - name: basic_top_n
+    label:
+      en_US: Basic · top_n
+      zh_Hans: 基础设置 · 未命中时提示的候选数
+    description:
+      en_US: 0=不提示最接近的图，范围 0~50。
+      zh_Hans: 0=不提示最接近的图，范围 0~50。
+    type: integer
+    default: 3
+  - name: delivery_napcat_mode
+    label:
+      en_US: delivery_napcat_mode
+      zh_Hans: 图片推送通道
+    description:
+      en_US: auto/bytes=本地下载并压缩后以字节发送（默认，最稳）；url=直接发送图床原图直链；url-scaled=发送图床缩放直链；native=不加工原样交给
+        LangBot 适配器。
+      zh_Hans: auto/bytes=本地下载并压缩后以字节发送（默认，最稳）；url=直接发送图床原图直链；url-scaled=发送图床缩放直链；native=不加工原样交给
+        LangBot 适配器。
+    type: select
+    options:
+    - name: auto
+      label:
+        en_US: auto
+        zh_Hans: auto
+    - name: native
+      label:
+        en_US: native
+        zh_Hans: native
+    - name: bytes
+      label:
+        en_US: bytes
+        zh_Hans: bytes
+    - name: url
+      label:
+        en_US: url
+        zh_Hans: url
+    - name: url-scaled
+      label:
+        en_US: url-scaled
+        zh_Hans: url-scaled
+    default: auto
+  - name: delivery_napcat_max_side
+    label:
+      en_US: delivery_napcat_max_side
+      zh_Hans: 本地压缩最长边（像素）
+    description:
+      en_US: auto/bytes 本地压缩按此等比缩放，1~4096。
+      zh_Hans: auto/bytes 本地压缩按此等比缩放，1~4096。
+    type: integer
+    default: 1920
+  - name: delivery_napcat_quality
+    label:
+      en_US: delivery_napcat_quality
+      zh_Hans: 本地压缩 JPEG 质量
+    description:
+      en_US: 1~100，auto/bytes 本地压缩生效。
+      zh_Hans: 1~100，auto/bytes 本地压缩生效。
+    type: integer
+    default: 85
+  - name: delivery_napcat_verify_scaled
+    label:
+      en_US: delivery_napcat_verify_scaled
+      zh_Hans: 实测校验图床缩放是否生效
+    description:
+      en_US: 开启后仅在实测缩放版更小时才标注「已压缩」。
+      zh_Hans: 开启后仅在实测缩放版更小时才标注「已压缩」。
+    type: boolean
+    default: true
+  - name: delivery_napcat_scaled_url_style
+    label:
+      en_US: delivery_napcat_scaled_url_style
+      zh_Hans: 缩放 URL 风格
+    description:
+      en_US: query=查询参数式；cf-path=Cloudflare Image Resizing 路径式。
+      zh_Hans: query=查询参数式；cf-path=Cloudflare Image Resizing 路径式。
+    type: select
+    options:
+    - name: query
+      label:
+        en_US: query
+        zh_Hans: query
+    - name: cf-path
+      label:
+        en_US: cf-path
+        zh_Hans: cf-path
+    default: query
+    show_if:
+      field: delivery_napcat_mode
+      operator: eq
+      value: url-scaled
+  - name: delivery_napcat_target_kb
+    label:
+      en_US: delivery_napcat_target_kb
+      zh_Hans: 本地压缩目标体积（KB）
+    description:
+      en_US: 0=只按质量编码一次；非 0 时逐档降质重编（最低 45，最多 3 次）。
+      zh_Hans: 0=只按质量编码一次；非 0 时逐档降质重编（最低 45，最多 3 次）。
+    type: integer
+    default: 0
+  - name: delivery_napcat_webp
+    label:
+      en_US: delivery_napcat_webp
+      zh_Hans: 本地压缩输出用 WebP
+    description:
+      en_US: 体积更小、编码更慢；反而变大时自动回退原字节。
+      zh_Hans: 体积更小、编码更慢；反而变大时自动回退原字节。
+    type: boolean
+    default: false
+  - name: image_bed_mode
+    label:
+      en_US: Image Bed · mode
+      zh_Hans: 图床设置 · 图床模式
+    description:
+      en_US: local=只存服务器本地；cloudflare_imgbed / generic_http 各自展开对应字段。
+      zh_Hans: local=只存服务器本地；cloudflare_imgbed / generic_http 各自展开对应字段。
+    type: select
+    options:
+    - name: local
+      label:
+        en_US: local
+        zh_Hans: local
+    - name: generic_http
+      label:
+        en_US: generic_http
+        zh_Hans: generic_http
+    - name: cloudflare_imgbed
+      label:
+        en_US: cloudflare_imgbed
+        zh_Hans: cloudflare_imgbed
+    default: local
+  - name: image_bed_api_url
+    label:
+      en_US: Image Bed · api_url
+      zh_Hans: 图床设置 · 图床上传接口地址
+    description:
+      en_US: 例如 Lsky Pro 为 https://bed.example.com/api/v1/upload。必须是公网可访问的 http/https
+        地址。
+      zh_Hans: 例如 Lsky Pro 为 https://bed.example.com/api/v1/upload。必须是公网可访问的 http/https
+        地址。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_token
+    label:
+      en_US: Image Bed · token
+      zh_Hans: 图床设置 · 图床鉴权 Token
+    description:
+      en_US: 图床的 API Token，留空则不携带鉴权信息。
+      zh_Hans: 图床的 API Token，留空则不携带鉴权信息。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_auth_header
+    label:
+      en_US: Image Bed · auth_header
+      zh_Hans: 图床设置 · 鉴权请求头名称
+    description:
+      en_US: Lsky Pro 用 Authorization；EasyImages 等部分图床用 token。留空表示不发送鉴权头。
+      zh_Hans: Lsky Pro 用 Authorization；EasyImages 等部分图床用 token。留空表示不发送鉴权头。
+    type: string
+    default: Authorization
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_auth_prefix
+    label:
+      en_US: Image Bed · auth_prefix
+      zh_Hans: 图床设置 · 鉴权头值前缀
+    description:
+      en_US: 拼接在 Token 前的字符串。Lsky Pro 为 “Bearer ”（注意保留尾部空格）；EasyImages 等通常留空。
+      zh_Hans: 拼接在 Token 前的字符串。Lsky Pro 为 “Bearer ”（注意保留尾部空格）；EasyImages 等通常留空。
+    type: string
+    default: 'Bearer '
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_file_field
+    label:
+      en_US: Image Bed · file_field
+      zh_Hans: 图床设置 · 上传文件字段名
+    description:
+      en_US: multipart 表单中图片文件的字段名，多数图床为 file，部分为 image。
+      zh_Hans: multipart 表单中图片文件的字段名，多数图床为 file，部分为 image。
+    type: string
+    default: file
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_extra_fields
+    label:
+      en_US: Image Bed · extra_fields
+      zh_Hans: 图床设置 · 附加表单字段
+    description:
+      en_US: 上传时随请求附加的固定表单字段，如部分图床要求的 strategy_id、api_secret 等。
+      zh_Hans: 上传时随请求附加的固定表单字段，如部分图床要求的 strategy_id、api_secret 等。
+    type: text
+    default: '{}'
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_url_path
+    label:
+      en_US: Image Bed · url_path
+      zh_Hans: 图床设置 · 响应中图片直链的 JSON 路径
+    description:
+      en_US: 上传成功后按点号路径从响应 JSON 中提取图片直链。默认值 data.url 适用于 Lsky Pro；EasyImages 常为 url
+        或 data.url；Chevereto 为 image.url，需按所用图床修改。
+      zh_Hans: 上传成功后按点号路径从响应 JSON 中提取图片直链。默认值 data.url 适用于 Lsky Pro；EasyImages 常为
+        url 或 data.url；Chevereto 为 image.url，需按所用图床修改。
+    type: string
+    default: data.url
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_timeout
+    label:
+      en_US: Image Bed · timeout
+      zh_Hans: 图床设置 · 上传超时（秒）
+    description:
+      en_US: 上传超时（秒）
+      zh_Hans: 上传超时（秒）
+    type: integer
+    default: 30
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: generic_http
+  - name: image_bed_cfi_base_url
+    label:
+      en_US: Image Bed · cfi_base_url
+      zh_Hans: 图床设置 · CloudFlare-ImgBed 站点地址
+    description:
+      en_US: 你部署的 CloudFlare-ImgBed 站点首页地址，如 https://img.example.com（不带尾斜杠）。必须是公网可访问的
+        http/https 地址。
+      zh_Hans: 你部署的 CloudFlare-ImgBed 站点首页地址，如 https://img.example.com（不带尾斜杠）。必须是公网可访问的
+        http/https 地址。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: cloudflare_imgbed
+  - name: image_bed_cfi_token
+    label:
+      en_US: Image Bed · cfi_token
+      zh_Hans: 图床设置 · CloudFlare-ImgBed API Token
+    description:
+      en_US: 站点后台「系统设置 → 安全设置 → API Token 管理」中创建。上传需要 upload 权限；如需 /溯源删除 同步删除远端文件还需
+        delete 权限（创建 Token 时勾选）。留空则不携带 Authorization 请求头（站点未开启登录校验时可留空）。
+      zh_Hans: 站点后台「系统设置 → 安全设置 → API Token 管理」中创建。上传需要 upload 权限；如需 /溯源删除 同步删除远端文件还需
+        delete 权限（创建 Token 时勾选）。留空则不携带 Authorization 请求头（站点未开启登录校验时可留空）。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: cloudflare_imgbed
+  - name: image_bed_cfi_auth_code
+    label:
+      en_US: Image Bed · cfi_auth_code
+      zh_Hans: 图床设置 · 上传鉴权码 authCode
+    description:
+      en_US: 站点启用登录校验时也可用上传鉴权码（upload 请求的 authCode 查询参数）上传，与 API Token 二选一或同时配置。
+      zh_Hans: 站点启用登录校验时也可用上传鉴权码（upload 请求的 authCode 查询参数）上传，与 API Token 二选一或同时配置。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: cloudflare_imgbed
+  - name: image_bed_cfi_upload_channel
+    label:
+      en_US: Image Bed · cfi_upload_channel
+      zh_Hans: 图床设置 · 存储渠道 uploadChannel
+    description:
+      en_US: 官方可选值：telegram、cfr2、s3、discord、huggingface、webdav。留空使用站点默认渠道。
+      zh_Hans: 官方可选值：telegram、cfr2、s3、discord、huggingface、webdav。留空使用站点默认渠道。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: cloudflare_imgbed
+  - name: image_bed_cfi_channel_name
+    label:
+      en_US: Image Bed · cfi_channel_name
+      zh_Hans: 图床设置 · 渠道名称 channelName
+    description:
+      en_US: 多渠道配置场景下指定具体渠道名（如多个 S3 渠道）；单渠道站点留空即可。
+      zh_Hans: 多渠道配置场景下指定具体渠道名（如多个 S3 渠道）；单渠道站点留空即可。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: cloudflare_imgbed
+  - name: image_bed_cfi_upload_folder
+    label:
+      en_US: Image Bed · cfi_upload_folder
+      zh_Hans: 图床设置 · 上传目录 uploadFolder
+    description:
+      en_US: 上传到站点的相对目录（如 img/test）。留空上传到根目录。
+      zh_Hans: 上传到站点的相对目录（如 img/test）。留空上传到根目录。
+    type: string
+    default: ''
+    show_if:
+      field: image_bed_mode
+      operator: eq
+      value: cloudflare_imgbed
+  - name: storage_bucket_mode
+    label:
+      en_US: Storage Bucket · mode
+      zh_Hans: 储存桶 · 储存桶模式
+    description:
+      en_US: none=不使用储存桶（登记原图走下方图床设置）；cloudflare_r2=Cloudflare R2 对象存储（官方 S3 兼容 API）；oracle_oci=甲骨文
+        OCI Object Storage（官方 S3 兼容 API）。选定后需把展开的全部【必填】项填齐，配置不完整时自动改用图床设置。
+      zh_Hans: none=不使用储存桶（登记原图走下方图床设置）；cloudflare_r2=Cloudflare R2 对象存储（官方 S3 兼容
+        API）；oracle_oci=甲骨文 OCI Object Storage（官方 S3 兼容 API）。选定后需把展开的全部【必填】项填齐，配置不完整时自动改用图床设置。
+    type: select
+    options:
+    - name: none
+      label:
+        en_US: none
+        zh_Hans: none
+    - name: cloudflare_r2
+      label:
+        en_US: cloudflare_r2
+        zh_Hans: cloudflare_r2
+    - name: oracle_oci
+      label:
+        en_US: oracle_oci
+        zh_Hans: oracle_oci
+    default: none
+  - name: storage_bucket_r2_account_id
+    label:
+      en_US: Storage Bucket · r2_account_id
+      zh_Hans: 储存桶 · R2 账户 ID（Account ID）
+    description:
+      en_US: Cloudflare 控制台 → R2 → 概览页右侧的「账户 ID」。
+      zh_Hans: Cloudflare 控制台 → R2 → 概览页右侧的「账户 ID」。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: cloudflare_r2
+  - name: storage_bucket_r2_access_key_id
+    label:
+      en_US: Storage Bucket · r2_access_key_id
+      zh_Hans: 储存桶 · R2 Access Key ID
+    description:
+      en_US: 在 R2「管理 R2 API 令牌」页创建 API 令牌（权限需含对象读写）后获得的 Access Key ID。
+      zh_Hans: 在 R2「管理 R2 API 令牌」页创建 API 令牌（权限需含对象读写）后获得的 Access Key ID。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: cloudflare_r2
+  - name: storage_bucket_r2_secret_access_key
+    label:
+      en_US: Storage Bucket · r2_secret_access_key
+      zh_Hans: 储存桶 · R2 Secret Access Key
+    description:
+      en_US: 创建 API 令牌时与 Access Key ID 一同生成，仅显示一次。
+      zh_Hans: 创建 API 令牌时与 Access Key ID 一同生成，仅显示一次。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: cloudflare_r2
+  - name: storage_bucket_r2_bucket
+    label:
+      en_US: Storage Bucket · r2_bucket
+      zh_Hans: 储存桶 · R2 存储桶名称
+    description:
+      en_US: 要使用的 R2 存储桶名。
+      zh_Hans: 要使用的 R2 存储桶名。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: cloudflare_r2
+  - name: storage_bucket_r2_endpoint
+    label:
+      en_US: Storage Bucket · r2_endpoint
+      zh_Hans: 储存桶 · R2 S3 endpoint
+    description:
+      en_US: 留空使用官方默认 https://<账户ID>.r2.cloudflarestorage.com；欧盟等司法区的存储桶按官方文档填 https://<账户ID>.eu.r2.cloudflarestorage.com。
+      zh_Hans: 留空使用官方默认 https://<账户ID>.r2.cloudflarestorage.com；欧盟等司法区的存储桶按官方文档填 https://<账户ID>.eu.r2.cloudflarestorage.com。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: cloudflare_r2
+  - name: storage_bucket_r2_public_base_url
+    label:
+      en_US: Storage Bucket · r2_public_base_url
+      zh_Hans: 储存桶 · R2 公开访问域名
+    description:
+      en_US: 在 R2 存储桶「设置 → 公开访问」中开启 r2.dev 子域（如 https://pub-xxxx.r2.dev）或绑定自定义域名。溯源回图需要长期有效的直链，未配置时该储存桶视为配置不完整。
+      zh_Hans: 在 R2 存储桶「设置 → 公开访问」中开启 r2.dev 子域（如 https://pub-xxxx.r2.dev）或绑定自定义域名。溯源回图需要长期有效的直链，未配置时该储存桶视为配置不完整。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: cloudflare_r2
+  - name: storage_bucket_oci_namespace
+    label:
+      en_US: Storage Bucket · oci_namespace
+      zh_Hans: 储存桶 · OCI 对象存储命名空间
+    description:
+      en_US: OCI 控制台「对象存储 → 存储桶」页面可见的 Object Storage Namespace 字符串。
+      zh_Hans: OCI 控制台「对象存储 → 存储桶」页面可见的 Object Storage Namespace 字符串。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: storage_bucket_oci_region
+    label:
+      en_US: Storage Bucket · oci_region
+      zh_Hans: 储存桶 · OCI 区域标识
+    description:
+      en_US: 如 ap-osaka-1、us-ashburn-1。
+      zh_Hans: 如 ap-osaka-1、us-ashburn-1。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: storage_bucket_oci_access_key_id
+    label:
+      en_US: Storage Bucket · oci_access_key_id
+      zh_Hans: 储存桶 · OCI Access Key
+    description:
+      en_US: OCI 控制台「用户设置 → Customer Secret Keys（客户密钥）」中生成的 Access Key（S3 兼容 API 凭据）。
+      zh_Hans: OCI 控制台「用户设置 → Customer Secret Keys（客户密钥）」中生成的 Access Key（S3 兼容 API
+        凭据）。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: storage_bucket_oci_secret_access_key
+    label:
+      en_US: Storage Bucket · oci_secret_access_key
+      zh_Hans: 储存桶 · OCI Secret Key
+    description:
+      en_US: 生成 Customer Secret Key 时显示的 Secret Key，仅显示一次。
+      zh_Hans: 生成 Customer Secret Key 时显示的 Secret Key，仅显示一次。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: storage_bucket_oci_bucket
+    label:
+      en_US: Storage Bucket · oci_bucket
+      zh_Hans: 储存桶 · OCI 存储桶名称
+    description:
+      en_US: 要使用的 OCI 存储桶名。
+      zh_Hans: 要使用的 OCI 存储桶名。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: storage_bucket_oci_endpoint
+    label:
+      en_US: Storage Bucket · oci_endpoint
+      zh_Hans: 储存桶 · OCI S3 endpoint
+    description:
+      en_US: 留空使用官方标准格式 https://<命名空间>.compat.objectstorage.<区域>.oraclecloud.com，一般无需填写。
+      zh_Hans: 留空使用官方标准格式 https://<命名空间>.compat.objectstorage.<区域>.oraclecloud.com，一般无需填写。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: storage_bucket_oci_public_bucket
+    label:
+      en_US: Storage Bucket · oci_public_bucket
+      zh_Hans: 储存桶 · 存储桶已设为公共可读
+    description:
+      en_US: 开启后直链使用官方对象 URL 格式 https://objectstorage.<区域>.oraclecloud.com/n/<命名空间>/b/<桶>/o/<对象名>；需先在
+        OCI 控制台将存储桶可见性设为 Public。开启或填写 oci_public_base_url 二选一，否则该储存桶视为配置不完整。
+      zh_Hans: 开启后直链使用官方对象 URL 格式 https://objectstorage.<区域>.oraclecloud.com/n/<命名空间>/b/<桶>/o/<对象名>；需先在
+        OCI 控制台将存储桶可见性设为 Public。开启或填写 oci_public_base_url 二选一，否则该储存桶视为配置不完整。
+    type: boolean
+    default: false
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: storage_bucket_oci_public_base_url
+    label:
+      en_US: Storage Bucket · oci_public_base_url
+      zh_Hans: 储存桶 · 自定义公开地址
+    description:
+      en_US: 优先于 oci_public_bucket 生效。可填自定义域名，或 OCI 控制台为存储桶创建的「带对象名前缀的预认证请求（PAR）」URL（以
+        /o/ 结尾），直链 = 该地址 + 对象名。
+      zh_Hans: 优先于 oci_public_bucket 生效。可填自定义域名，或 OCI 控制台为存储桶创建的「带对象名前缀的预认证请求（PAR）」URL（以
+        /o/ 结尾），直链 = 该地址 + 对象名。
+    type: string
+    default: ''
+    show_if:
+      field: storage_bucket_mode
+      operator: eq
+      value: oracle_oci
+  - name: random_media_base_url
+    label:
+      en_US: Random Media · base_url
+      zh_Hans: 随机图 · 图床站点地址
+    description:
+      en_US: 你部署的 CloudFlare-ImgBed 站点首页地址，如 https://img.example.com（不带尾斜杠，且不能含账号密码/查询参数）。必须是公网可访问的
+        http/https 地址。
+      zh_Hans: 你部署的 CloudFlare-ImgBed 站点首页地址，如 https://img.example.com（不带尾斜杠，且不能含账号密码/查询参数）。必须是公网可访问的
+        http/https 地址。
+    type: string
+    default: ''
+  - name: random_media_lan_base_url
+    label:
+      en_US: Random Media · lan_base_url
+      zh_Hans: 随机图 · 图床内网直连地址
+    description:
+      en_US: 图床与 AstrBot 同内网时的直连地址（如 http://172.20.0.1:7658），取图不走公网；该主机加入 SSRF 白名单。留空则用上方地址。
+      zh_Hans: 图床与 AstrBot 同内网时的直连地址（如 http://172.20.0.1:7658），取图不走公网；该主机加入 SSRF 白名单。留空则用上方地址。
+    type: string
+    default: ''
+  - name: random_media_api_endpoint
+    label:
+      en_US: Random Media · api_endpoint
+      zh_Hans: 随机图 · 随机图接口路径
+    description:
+      en_US: 随机图接口的相对路径，默认 /random。必须是相对路径（不能填完整 URL）。
+      zh_Hans: 随机图接口的相对路径，默认 /random。必须是相对路径（不能填完整 URL）。
+    type: string
+    default: /random
+  - name: random_media_api_token
+    label:
+      en_US: Random Media · api_token
+      zh_Hans: 随机图 · 随机图接口 Token
+    description:
+      en_US: '以 Authorization: Bearer 请求头发送；站点未开启鉴权时留空。注意：配置 Token 时图床地址必须为 https，否则插件会拒绝请求以防明文泄露。'
+      zh_Hans: '以 Authorization: Bearer 请求头发送；站点未开启鉴权时留空。注意：配置 Token 时图床地址必须为 https，否则插件会拒绝请求以防明文泄露。'
+    type: string
+    default: ''
+  - name: random_media_default_dir
+    label:
+      en_US: Random Media · default_dir
+      zh_Hans: 随机图 · 默认目录
+    description:
+      en_US: 未在命令中指定目录时，从该相对目录（含子目录）取随机图，如 风景/2026。留空则从图床根目录取图。
+      zh_Hans: 未在命令中指定目录时，从该相对目录（含子目录）取随机图，如 风景/2026。留空则从图床根目录取图。
+    type: string
+    default: ''
+  - name: random_media_timeout
+    label:
+      en_US: Random Media · timeout
+      zh_Hans: 随机图 · 请求超时（秒）
+    description:
+      en_US: 随机图接口单次请求的超时时间。
+      zh_Hans: 随机图接口单次请求的超时时间。
+    type: float
+    default: 10.0
+  - name: random_media_retry_count
+    label:
+      en_US: Random Media · retry_count
+      zh_Hans: 随机图 · 失败重试次数
+    description:
+      en_US: 请求失败（网络错误或非 200 响应）时的重试次数，采用指数退避，范围 0~10。403 不重试（属配置前置条件，重试无意义）。
+      zh_Hans: 请求失败（网络错误或非 200 响应）时的重试次数，采用指数退避，范围 0~10。403 不重试（属配置前置条件，重试无意义）。
+    type: integer
+    default: 3
+  - name: random_media_show_file_info
+    label:
+      en_US: Random Media · show_file_info
+      zh_Hans: 随机图 · 回传时附带文件名
+    description:
+      en_US: 开启后随机媒体文案会带上文件名（如 “🖼️ 风景.jpg”）；关闭只显示“随机图片发送成功/随机视频发送成功”。
+      zh_Hans: 开启后随机媒体文案会带上文件名（如 “🖼️ 风景.jpg”）；关闭只显示“随机图片发送成功/随机视频发送成功”。
+    type: boolean
+    default: true
+  - name: random_media_enable_llm
+    label:
+      en_US: Random Media · enable_llm
+      zh_Hans: 随机图 · 允许 LLM 工具调用
+    description:
+      en_US: 是否允许 LLM 通过 sendRandomMedia 工具请求随机图；关闭后仅可用 /随机图、/随机视频 命令，工具调用会提示已禁用。
+      zh_Hans: 是否允许 LLM 通过 sendRandomMedia 工具请求随机图；关闭后仅可用 /随机图、/随机视频 命令，工具调用会提示已禁用。
+    type: boolean
+    default: true
+  - name: random_media_send_thumbnail
+    label:
+      en_US: Random Media · send_thumbnail
+      zh_Hans: 随机图 · 随机图发送缩略图
+    description:
+      en_US: 发同一点的 720px 缩略图替身；会话历史仍记原图，/原图 不受影响。查不到替身时自动发原图。
+      zh_Hans: 发同一点的 720px 缩略图替身；会话历史仍记原图，/原图 不受影响。查不到替身时自动发原图。
+    type: boolean
+    default: true
+  - name: checkin_enabled
+    label:
+      en_US: Check-in · enabled
+      zh_Hans: 每日签到 · 启用每日签到
+    description:
+      en_US: 关闭后 /签到 只提示功能已关闭。
+      zh_Hans: 关闭后 /签到 只提示功能已关闭。
+    type: boolean
+    default: true
+  - name: checkin_mode
+    label:
+      en_US: Check-in · mode
+      zh_Hans: 每日签到 · 签到内容模式
+    description:
+      en_US: quote=随机图 + 随机语句（现有行为）；weibo=随机取一条微博文案及其图库对应图片，卡片显示博主与发博日期、不显示链接。文案放
+        data/plugin_data/astrbot_plugin_image_trace/weibo/（CSV 或 MD），或用 /签到文案导入 上传；精确配图由离线生成的
+        weibo_post_map.json 提供（本仓库不附带生成脚本，格式见 weibo_posts.save_post_map），签到只读本地表不请求微博。
+      zh_Hans: quote=随机图 + 随机语句（现有行为）；weibo=随机取一条微博文案及其图库对应图片，卡片显示博主与发博日期、不显示链接。文案放
+        data/plugin_data/astrbot_plugin_image_trace/weibo/（CSV 或 MD），或用 /签到文案导入 上传；精确配图由离线生成的
+        weibo_post_map.json 提供（本仓库不附带生成脚本，格式见 weibo_posts.save_post_map），签到只读本地表不请求微博。
+    type: select
+    options:
+    - name: quote
+      label:
+        en_US: quote
+        zh_Hans: quote
+    - name: weibo
+      label:
+        en_US: weibo
+        zh_Hans: weibo
+    default: quote
+  - name: checkin_render_mode
+    label:
+      en_US: Check-in · render_mode
+      zh_Hans: 每日签到 · 图文呈现方式
+    description:
+      en_US: card=本地合成带边框的卡片（单条图文，需先取一张图再合成；文字区会被「显示签到文字」开关决定是否画出来）；simple=不合成，直接把图片
+        + 文字发出去（图片仍按推送通道交付，auto 下 OneBot 可能本地下载压缩）。用缩略图还是原图由「签到取图模式」决定。
+      zh_Hans: card=本地合成带边框的卡片（单条图文，需先取一张图再合成；文字区会被「显示签到文字」开关决定是否画出来）；simple=不合成，直接把图片
+        + 文字发出去（图片仍按推送通道交付，auto 下 OneBot 可能本地下载压缩）。用缩略图还是原图由「签到取图模式」决定。
+    type: select
+    options:
+    - name: card
+      label:
+        en_US: card
+        zh_Hans: card
+    - name: simple
+      label:
+        en_US: simple
+        zh_Hans: simple
+    default: card
+  - name: checkin_image_mode
+    label:
+      en_US: Check-in · image_mode
+      zh_Hans: 每日签到 · 签到取图模式
+    description:
+      en_US: thumbnail=用图床 720px 缩略图（体积小、发送快，推荐）；original=用原图（画质全尺寸，代价是下载与上传都更慢，QQ
+        官方机器人还可能撞 5MB 直传上限）。该选项只作用于 /签到，与「随机图」组的 send_thumbnail 完全独立、互不影响。card 模式下两种取值都会合成卡片（原图会先降采样到最长边
+        1440px）。
+      zh_Hans: thumbnail=用图床 720px 缩略图（体积小、发送快，推荐）；original=用原图（画质全尺寸，代价是下载与上传都更慢，QQ
+        官方机器人还可能撞 5MB 直传上限）。该选项只作用于 /签到，与「随机图」组的 send_thumbnail 完全独立、互不影响。card 模式下两种取值都会合成卡片（原图会先降采样到最长边
+        1440px）。
+    type: select
+    options:
+    - name: thumbnail
+      label:
+        en_US: thumbnail
+        zh_Hans: thumbnail
+    - name: original
+      label:
+        en_US: original
+        zh_Hans: original
+    default: thumbnail
+  - name: checkin_show_quote
+    label:
+      en_US: Check-in · show_quote
+      zh_Hans: 每日签到 · 显示签到文字
+    description:
+      en_US: true=卡片/消息里带那句文字（quote 模式是随机语句，weibo 模式是微博文案）；false=只发美图和签到信息（连续/累计天数），卡片连文字区一起省掉，也不会再去请求语句接口。
+      zh_Hans: true=卡片/消息里带那句文字（quote 模式是随机语句，weibo 模式是微博文案）；false=只发美图和签到信息（连续/累计天数），卡片连文字区一起省掉，也不会再去请求语句接口。
+    type: boolean
+    default: true
+  - name: checkin_show_sender
+    label:
+      en_US: Check-in · show_sender
+      zh_Hans: 每日签到 · 显示签到者群昵称
+    description:
+      en_US: true=在签到文字里带上发送者群昵称（群聊内优先查 OneBot get_group_member_info 的群名片 card，成员未设置群名片时只能显示
+        QQ 昵称；QQ 官方机器人 qq_official 没有群名片/群昵称，只能显示事件 username 的 QQ 昵称；消息首行「✅ 群昵称 签到成功…」+
+        卡片页脚「群昵称 · 连续签到 3 天 · 累计 10 天」）；false=只显示天数。名字超长会截断到 16 字，卡片上不渲染 emoji。可在群里发
+        /溯源昵称 诊断实际取到的值。
+      zh_Hans: true=在签到文字里带上发送者群昵称（群聊内优先查 OneBot get_group_member_info 的群名片 card，成员未设置群名片时只能显示
+        QQ 昵称；QQ 官方机器人 qq_official 没有群名片/群昵称，只能显示事件 username 的 QQ 昵称；消息首行「✅ 群昵称 签到成功…」+
+        卡片页脚「群昵称 · 连续签到 3 天 · 累计 10 天」）；false=只显示天数。名字超长会截断到 16 字，卡片上不渲染 emoji。可在群里发
+        /溯源昵称 诊断实际取到的值。
+    type: boolean
+    default: true
+  - name: checkin_border_px
+    label:
+      en_US: Check-in · border_px
+      zh_Hans: 每日签到 · 卡片边框宽度（像素）
+    description:
+      en_US: 0=按图片宽度自动（约 4.5%，最小 12px）；仅在 card 模式生效，范围 0~200。
+      zh_Hans: 0=按图片宽度自动（约 4.5%，最小 12px）；仅在 card 模式生效，范围 0~200。
+    type: integer
+    default: 0
+  - name: checkin_utc_offset_hours
+    label:
+      en_US: Check-in · utc_offset_hours
+      zh_Hans: 每日签到 · 签到时区（UTC 偏移小时）
+    description:
+      en_US: 默认 8=北京时间，每天 0 点刷新；范围 -12~14。
+      zh_Hans: 默认 8=北京时间，每天 0 点刷新；范围 -12~14。
+    type: integer
+    default: 8
+  - name: checkin_quote_source
+    label:
+      en_US: Check-in · quote_source
+      zh_Hans: 每日签到 · 语句来源
+    description:
+      en_US: builtin=只用本地语句库（data 目录下 quotes.txt，可自行增删）；api=优先请求下方接口，任何失败自动回退本地语句库；mixed=每次随机选择本地或在线接口，在线失败同样回退本地。
+      zh_Hans: builtin=只用本地语句库（data 目录下 quotes.txt，可自行增删）；api=优先请求下方接口，任何失败自动回退本地语句库；mixed=每次随机选择本地或在线接口，在线失败同样回退本地。
+    type: select
+    options:
+    - name: builtin
+      label:
+        en_US: builtin
+        zh_Hans: builtin
+    - name: api
+      label:
+        en_US: api
+        zh_Hans: api
+    - name: mixed
+      label:
+        en_US: mixed
+        zh_Hans: mixed
+    default: builtin
+  - name: checkin_quote_local_text
+    label:
+      en_US: Check-in · quote_local_text
+      zh_Hans: 每日签到 · 本地语句（每行一句）
+    description:
+      en_US: '直接粘贴即可导入本地语句：每行一句，空行与 # 开头的行会被忽略。填写后本地池只使用这里的内容；留空则读取 data 目录下的 quotes.txt（首次自动写入内置语句）。'
+      zh_Hans: '直接粘贴即可导入本地语句：每行一句，空行与 # 开头的行会被忽略。填写后本地池只使用这里的内容；留空则读取 data 目录下的 quotes.txt（首次自动写入内置语句）。'
+    type: text
+    default: ''
+  - name: checkin_quote_api_url
+    label:
+      en_US: Check-in · quote_api_url
+      zh_Hans: 每日签到 · 语句接口地址
+    description:
+      en_US: 任意 http(s) GET 接口，可自带查询参数。示例：一言 https://v1.hitokoto.cn/?encode=json；今日诗词
+        https://v1.jinrishici.com/all.json；纯文本接口直接填 URL。仅在 api / mixed 模式下使用，留空等同
+        builtin。
+      zh_Hans: 任意 http(s) GET 接口，可自带查询参数。示例：一言 https://v1.hitokoto.cn/?encode=json；今日诗词
+        https://v1.jinrishici.com/all.json；纯文本接口直接填 URL。仅在 api / mixed 模式下使用，留空等同
+        builtin。
+    type: string
+    default: https://v1.hitokoto.cn/?encode=json&c=d&c=i&c=k
+  - name: checkin_quote_json_path
+    label:
+      en_US: Check-in · quote_json_path
+      zh_Hans: 每日签到 · 语句 JSON 字段路径
+    description:
+      en_US: 点号路径，如 hitokoto、data.content、data.hitokoto；留空则自动探测 hitokoto/sentence/content/text
+        等常见字段。响应非 JSON 时按纯文本取首行。
+      zh_Hans: 点号路径，如 hitokoto、data.content、data.hitokoto；留空则自动探测 hitokoto/sentence/content/text
+        等常见字段。响应非 JSON 时按纯文本取首行。
+    type: string
+    default: hitokoto
+  - name: checkin_quote_api_headers
+    label:
+      en_US: Check-in · quote_api_headers
+      zh_Hans: 每日签到 · 语句接口请求头
+    description:
+      en_US: '需要 Token / Referer 的接口在此填写，如 {"Authorization": "Bearer xxx"}；该项不是 secret
+        字段，请勿在公开配置中留存凭证。'
+      zh_Hans: '需要 Token / Referer 的接口在此填写，如 {"Authorization": "Bearer xxx"}；该项不是
+        secret 字段，请勿在公开配置中留存凭证。'
+    type: text
+    default: '{}'
+  - name: checkin_quote_timeout
+    label:
+      en_US: Check-in · quote_timeout
+      zh_Hans: 每日签到 · 语句接口超时（秒）
+    description:
+      en_US: 超时即回退本地语句库，不影响签到；仅在 api / mixed 模式下使用。
+      zh_Hans: 超时即回退本地语句库，不影响签到；仅在 api / mixed 模式下使用。
+    type: integer
+    default: 5
+  - name: checkin_font_path
+    label:
+      en_US: Check-in · font_path
+      zh_Hans: 每日签到 · 中文字体文件路径
+    description:
+      en_US: 绝对路径（.ttf/.ttc/.otf）。留空自动查找系统字体（Windows 微软雅黑/黑体、Linux Noto CJK/文泉驿、macOS
+        苹方）；全部找不到时自动使用 simple 模式。
+      zh_Hans: 绝对路径（.ttf/.ttc/.otf）。留空自动查找系统字体（Windows 微软雅黑/黑体、Linux Noto CJK/文泉驿、macOS
+        苹方）；全部找不到时自动使用 simple 模式。
+    type: string
+    default: ''
+  - name: vector_search_qdrant_url
+    label:
+      en_US: Vector Search · qdrant_url
+      zh_Hans: 向量检索 · Qdrant 服务地址
+    description:
+      en_US: Qdrant REST 地址，如 http://<你的服务器IP>:6333。必须是公网可达的 http/https 地址（插件出网经 SSRF
+        校验，不接受内网地址）。
+      zh_Hans: Qdrant REST 地址，如 http://<你的服务器IP>:6333。必须是公网可达的 http/https 地址（插件出网经
+        SSRF 校验，不接受内网地址）。
+    type: string
+    default: ''
+  - name: vector_search_qdrant_api_key
+    label:
+      en_US: Vector Search · qdrant_api_key
+      zh_Hans: 向量检索 · Qdrant API Key
+    description:
+      en_US: Qdrant 启动时通过 QDRANT__SERVICE__API_KEY 设置的密钥，留空则不带鉴权头。
+      zh_Hans: Qdrant 启动时通过 QDRANT__SERVICE__API_KEY 设置的密钥，留空则不带鉴权头。
+    type: string
+    default: ''
+  - name: vector_search_collection_name
+    label:
+      en_US: Vector Search · collection_name
+      zh_Hans: 向量检索 · Qdrant 集合名
+    description:
+      en_US: 向量点所在的集合，需与图床入库侧一致。
+      zh_Hans: 向量点所在的集合，需与图床入库侧一致。
+    type: string
+    default: imgbed_images
+  - name: vector_search_embed_base_url
+    label:
+      en_US: Vector Search · embed_base_url
+      zh_Hans: 向量检索 · 多模态向量 AI 地址
+    description:
+      en_US: OpenAI 兼容 embedding 服务的 base，如 https://<你的网关域名>/v1（不带尾斜杠），实际请求 POST {base}/embeddings。与图床入库侧填同一个地址。
+      zh_Hans: OpenAI 兼容 embedding 服务的 base，如 https://<你的网关域名>/v1（不带尾斜杠），实际请求 POST
+        {base}/embeddings。与图床入库侧填同一个地址。
+    type: string
+    default: ''
+  - name: vector_search_embed_api_key
+    label:
+      en_US: Vector Search · embed_api_key
+      zh_Hans: 向量检索 · 向量 AI API Key
+    description:
+      en_US: 'embedding 请求的 Authorization: Bearer 密钥；网关未开启鉴权时可留空（留空则不带鉴权头）。'
+      zh_Hans: 'embedding 请求的 Authorization: Bearer 密钥；网关未开启鉴权时可留空（留空则不带鉴权头）。'
+    type: string
+    default: ''
+  - name: vector_search_embed_model
+    label:
+      en_US: Vector Search · embed_model
+      zh_Hans: 向量检索 · 多模态图片向量模型
+    description:
+      en_US: 接受图片输入的多模态 embedding 模型 ID（文本 embedding 模型无法对图片向量化），例如 Qwen/Qwen3-VL-Embedding-8B。必须与图床入库侧一致。
+      zh_Hans: 接受图片输入的多模态 embedding 模型 ID（文本 embedding 模型无法对图片向量化），例如 Qwen/Qwen3-VL-Embedding-8B。必须与图床入库侧一致。
+    type: string
+    default: ''
+  - name: vector_search_similarity_threshold
+    label:
+      en_US: Vector Search · similarity_threshold
+      zh_Hans: 向量检索 · 向量相似度阈值（0~1）
+    description:
+      en_US: Qdrant cosine 相似度达到该值判定命中（同一张图的压缩/裁剪变体通常 0.85+，不同图通常更低）。建议先用少量成对图片实测校准。
+      zh_Hans: Qdrant cosine 相似度达到该值判定命中（同一张图的压缩/裁剪变体通常 0.85+，不同图通常更低）。建议先用少量成对图片实测校准。
+    type: float
+    default: 0.8
+  - name: vector_search_duplicate_vector_threshold
+    label:
+      en_US: Vector Search · duplicate_vector_threshold
+      zh_Hans: 向量检索 · 重复图片向量阈值（0~1）
+    description:
+      en_US: 向量命中候选之间的 cosine 相似度达到该值时视为同一张图，只回传相似度最高的一张并显示合并数量。Qdrant 未返回向量时仅按相同
+        src/image_url 去重。
+      zh_Hans: 向量命中候选之间的 cosine 相似度达到该值时视为同一张图，只回传相似度最高的一张并显示合并数量。Qdrant 未返回向量时仅按相同
+        src/image_url 去重。
+    type: float
+    default: 0.995
+  - name: vector_search_vector_index_on_register
+    label:
+      en_US: Vector Search · vector_index_on_register
+      zh_Hans: 向量检索 · 登记原图时同步写入向量库
+    description:
+      en_US: /登记原图 上传成功后，把新图向量写入 Qdrant（cloudflare_imgbed 模式由图床侧钩子自动入库，插件不会重复写）。
+      zh_Hans: /登记原图 上传成功后，把新图向量写入 Qdrant（cloudflare_imgbed 模式由图床侧钩子自动入库，插件不会重复写）。
+    type: boolean
+    default: true
+  - name: vector_search_embed_image_input
+    label:
+      en_US: Vector Search · embed_image_input
+      zh_Hans: 向量检索 · 图片输入序列化格式
+    description:
+      en_US: 向量模型接口的图片入参风格，需与图床入库侧一致；不一致则检索不到。不确定时保持默认，先用少量图片执行 /溯源 验证。
+      zh_Hans: 向量模型接口的图片入参风格，需与图床入库侧一致；不一致则检索不到。不确定时保持默认，先用少量图片执行 /溯源 验证。
+    type: select
+    options:
+    - name: nemotron-vl
+      label:
+        en_US: nemotron-vl
+        zh_Hans: nemotron-vl
+    - name: qwen-vl
+      label:
+        en_US: qwen-vl
+        zh_Hans: qwen-vl
+    - name: dataurl
+      label:
+        en_US: dataurl
+        zh_Hans: dataurl
+    - name: jina-image
+      label:
+        en_US: jina-image
+        zh_Hans: jina-image
+    default: nemotron-vl
+  - name: vector_search_embed_input_type
+    label:
+      en_US: Vector Search · embed_input_type
+      zh_Hans: 向量检索 · NVIDIA 非对称模型 input_type
+    description:
+      en_US: 仅 nemotron-vl 模式相关：llama-nemotron-embed-vl 是非对称模型，图片只能走 passage 侧（query
+        侧拒绝图片）。本插件对图片固定使用 passage，此值仅供与图床入库侧核对一致性。
+      zh_Hans: 仅 nemotron-vl 模式相关：llama-nemotron-embed-vl 是非对称模型，图片只能走 passage 侧（query
+        侧拒绝图片）。本插件对图片固定使用 passage，此值仅供与图床入库侧核对一致性。
+    type: select
+    options:
+    - name: passage
+      label:
+        en_US: passage
+        zh_Hans: passage
+    - name: query
+      label:
+        en_US: query
+        zh_Hans: query
+    default: passage
+    show_if:
+      field: vector_search_embed_image_input
+      operator: eq
+      value: nemotron-vl
+  - name: vector_search_top_k
+    label:
+      en_US: Vector Search · top_k
+      zh_Hans: 向量检索 · 向量检索返回候选数
+    description:
+      en_US: 每次从 Qdrant 取回的最相似点数：达到相似度阈值的命中会全部回传（按相似度降序），因此该值同时也是单次回传图片数量的上限；未命中时其中前
+        top_n 条作为候选列出。范围 1~50。
+      zh_Hans: 每次从 Qdrant 取回的最相似点数：达到相似度阈值的命中会全部回传（按相似度降序），因此该值同时也是单次回传图片数量的上限；未命中时其中前
+        top_n 条作为候选列出。范围 1~50。
+    type: integer
+    default: 5
+  - name: vector_search_request_timeout
+    label:
+      en_US: Vector Search · request_timeout
+      zh_Hans: 向量检索 · 请求超时（秒）
+    description:
+      en_US: embedding 与 Qdrant 请求的超时时间。大模型 embedding 较慢时可调大。
+      zh_Hans: embedding 与 Qdrant 请求的超时时间。大模型 embedding 较慢时可调大。
+    type: integer
+    default: 30
+  - name: limits_max_download_mb
+    label:
+      en_US: Limits & Cache · max_download_mb
+      zh_Hans: 限制与缓存 · 单张图片下载上限（MB）
+    description:
+      en_US: 超过即放弃下载。不作用于 QQ 官方分片通道（见其独立上限）。
+      zh_Hans: 超过即放弃下载。不作用于 QQ 官方分片通道（见其独立上限）。
+    type: integer
+    default: 20
+  - name: limits_remote_hash_enabled
+    label:
+      en_US: Limits & Cache · remote_hash_enabled
+      zh_Hans: 限制与缓存 · 图床哈希索引
+    description:
+      en_US: 启动时从图床拉取预置 pHash，使哈希引擎也能反查图床图片；只需配置 Qdrant 地址（不依赖 embedding）。
+      zh_Hans: 启动时从图床拉取预置 pHash，使哈希引擎也能反查图床图片；只需配置 Qdrant 地址（不依赖 embedding）。
+    type: boolean
+    default: true
+  - name: limits_remote_hash_ttl
+    label:
+      en_US: Limits & Cache · remote_hash_ttl
+      zh_Hans: 限制与缓存 · 哈希缓存有效期（秒）
+    description:
+      en_US: 超期或缓存为空时重建；切换 hash_size 后旧精度缓存会自动失效。
+      zh_Hans: 超期或缓存为空时重建；切换 hash_size 后旧精度缓存会自动失效。
+    type: integer
+    default: 21600
+  - name: limits_remote_hash_max_points
+    label:
+      en_US: Limits & Cache · remote_hash_max_points
+      zh_Hans: 限制与缓存 · 哈希拉取上限
+    description:
+      en_US: 0=不限；调试时设小值（如 50）先验证链路。
+      zh_Hans: 0=不限；调试时设小值（如 50）先验证链路。
+    type: integer
+    default: 0
+  components:
+    EventListener:
+      fromDirs:
+      - path: components/event_listener/
+    Tool:
+      fromDirs:
+      - path: components/tools/
+execution:
+  python:
+    path: main.py
+    attr: ImageTracePlugin

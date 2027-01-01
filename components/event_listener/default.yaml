@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: EventListener
+metadata:
+  name: default
+  label:
+    en_US: Image Trace message listener
+    zh_Hans: 图片溯源消息监听
+  description:
+    en_US: Intercept plugin commands on incoming messages and stop LangBot default processing.
+    zh_Hans: 在消息进入默认流程前识别并处理插件指令（/溯源、/随机图、/签到、/原图 等）。
+spec:
+execution:
+  python:
+    path: default.py
+    attr: ImageTraceEventListener

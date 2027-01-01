@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Tool
+metadata:
+  name: sendRandomMedia
+  label:
+    en_US: Send Random Media
+    zh_Hans: 发送随机图片/视频
+  description:
+    en_US: Send a random image or video from the configured image bed to the current chat.
+    zh_Hans: 从配置的图床随机取一张图片或一段视频发送到当前会话。
+spec:
+  parameters:
+    type: object
+    properties:
+      directory:
+        type: string
+        description: 目录路径，指定从哪个目录获取随机媒体，可选。
+      content_type:
+        type: string
+        enum:
+          - image
+          - video
+        description: 内容类型，可选值为 image 或 video，可选。
+  llm_prompt: 发送随机图片或视频。当用户请求随机图片或视频时使用此工具。
+execution:
+  python:
+    path: send_random_media.py
+    attr: SendRandomMedia

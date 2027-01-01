@@ -1,0 +1,5 @@
+langbot-plugin>=0.7.37,<0.8
+pillow>=10.0.0
+numpy>=1.24.0
+aiohttp>=3.10
+pillow-heif>=0.16

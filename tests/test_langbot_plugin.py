@@ -1,0 +1,522 @@
+"""LangBot 适配层、指令路由、投递服务与端到端流程测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import io
+import os
+from types import SimpleNamespace
+
+import pytest
+from langbot_plugin.api.entities import events
+from langbot_plugin.api.entities.builtin.platform import message as lb_message
+from PIL import Image as PILImage
+
+from image_trace import segments
+from image_trace.adapter import (
+    LangBotEvent,
+    ToolEvent,
+    convert_inbound_chain,
+    to_langbot_chain,
+)
+from image_trace.config.langbot import (
+    build_nested_config,
+    command_prefix_from_config,
+    data_dir_from_config,
+)
+from image_trace.core import ImageTraceCore
+from image_trace.delivery import DeliveryService
+from image_trace.image_delivery import CompressionEvidence
+from image_trace.router import dispatch, parse_command
+
+
+def make_png(color=(200, 30, 30), size=(64, 64)) -> bytes:
+    buf = io.BytesIO()
+    PILImage.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def data_url(data: bytes, mime: str = "image/png") -> str:
+    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+
+class FakeEventContext:
+    def __init__(self, chain, *, launcher_type="group", sender_id="20002", role="ADMINISTRATOR"):
+        self.replies = []
+        self.prevented = False
+        self.event = SimpleNamespace(
+            message_chain=chain,
+            launcher_type=launcher_type,
+            launcher_id="10001" if launcher_type == "group" else sender_id,
+            sender_id=sender_id,
+            message_event=SimpleNamespace(
+                sender=SimpleNamespace(
+                    member_name="tester",
+                    nickname="tester",
+                    permission=SimpleNamespace(value=role),
+                )
+            ),
+        )
+
+    async def reply(self, chain, quote_origin=False):
+        self.replies.append(chain)
+        return {}
+
+    async def get_bot_uuid(self):
+        return "bot-uuid-1"
+
+    def prevent_default(self):
+        self.prevented = True
+
+
+class FakePlugin:
+    def __init__(self):
+        self.core = None
+        self.sent_messages = []
+
+    async def invoke_llm(self, **kwargs):
+        return SimpleNamespace(content="是")
+
+    async def send_message(self, **kwargs):
+        self.sent_messages.append(kwargs)
+        return {"message_id": "sent-1"}
+
+
+# ----------------------------------------------------------------------
+# 配置转换
+# ----------------------------------------------------------------------
+
+
+def test_build_nested_config_maps_groups_and_json_fields():
+    nested = build_nested_config(
+        {
+            "basic_search_engine": "hash",
+            "basic_scan_dirs": ["/a", "/b"],
+            "image_bed_extra_fields": '{"album": "x"}',
+            "checkin_quote_api_headers": "bad-json",
+            "delivery_napcat_mode": "url",
+            "unknown_key": 1,
+        }
+    )
+    assert nested["basic"]["search_engine"] == "hash"
+    assert nested["basic"]["scan_dirs"] == ["/a", "/b"]
+    assert nested["image_bed"]["extra_fields"] == {"album": "x"}
+    assert nested["checkin"]["quote_api_headers"] == {}
+    assert nested["delivery"]["napcat_mode"] == "url"
+    assert "unknown_key" not in nested
+
+
+def test_data_dir_and_prefix_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    default_dir = data_dir_from_config(build_nested_config({}))
+    assert default_dir.endswith(".langbot_plugin_image_trace")
+    assert data_dir_from_config(build_nested_config({"basic_data_dir": str(tmp_path / "d")})) == str(
+        tmp_path / "d"
+    )
+    assert command_prefix_from_config(build_nested_config({})) == "/"
+    assert command_prefix_from_config(build_nested_config({"basic_command_prefix": "!"})) == "!"
+
+
+# ----------------------------------------------------------------------
+# 路由解析
+# ----------------------------------------------------------------------
+
+
+def test_parse_command_aliases_and_prefix():
+    assert parse_command("/溯源", "/") == ("溯源", "")
+    assert parse_command("/找原图 风景", "/") == ("溯源", "风景")
+    assert parse_command("/原图修复", "/") == ("原图修复", "")
+    assert parse_command("/原图", "/") == ("原图", "")
+    assert parse_command("/溯源@bot", "/") == ("溯源", "")
+    assert parse_command("!随机图 风景", "!") == ("随机图", "风景")
+    assert parse_command("hello", "/") is None
+    assert parse_command("/", "/") is None
+
+
+@pytest.mark.asyncio
+async def test_router_admin_gate_and_delete_argument(tmp_path):
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    plugin.core = core
+
+    # 非管理员：被拒，不进入控制器
+    ctx = FakeEventContext(lb_message.MessageChain([lb_message.Plain(text="/溯源删除 1")]), role="MEMBER")
+    event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b", tmp_dir=core.tmp_dir)
+    await dispatch(core, event, "溯源删除", "1")
+    assert "仅管理员" in str(ctx.replies[-1])
+    event.cleanup()
+
+    # 管理员 + 非法编号：用法提示
+    ctx = FakeEventContext(lb_message.MessageChain([lb_message.Plain(text="/溯源删除 abc")]))
+    event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b", tmp_dir=core.tmp_dir)
+    await dispatch(core, event, "溯源删除", "abc")
+    assert "用法" in str(ctx.replies[-1])
+    event.cleanup()
+
+    # admin_ids 配置对私聊生效
+    core.config.setdefault("basic", {})["admin_ids"] = ["20002"]
+    ctx = FakeEventContext(
+        lb_message.MessageChain([lb_message.Plain(text="/溯源状态")]),
+        launcher_type="person",
+        role="MEMBER",
+    )
+    event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b", tmp_dir=core.tmp_dir)
+    assert event.is_admin() is True
+    event.cleanup()
+    await core.terminate()
+
+
+# ----------------------------------------------------------------------
+# 消息段与事件适配
+# ----------------------------------------------------------------------
+
+
+def test_inbound_chain_converts_plain_image_quote_and_file(tmp_path):
+    png = make_png()
+    tracker: list[str] = []
+    chain = lb_message.MessageChain(
+        [
+            lb_message.Plain(text="/溯源 "),
+            lb_message.Image(url="https://example.com/a.png", base64=data_url(png)),
+            lb_message.Quote(
+                id="42",
+                sender_id="u1",
+                origin=lb_message.MessageChain(
+                    [lb_message.Plain(text="🖼️ 原图"), lb_message.Image(url="https://example.com/b.png")]
+                ),
+            ),
+            lb_message.File(name="a.csv", url="https://example.com/a.csv"),
+        ]
+    )
+    converted = convert_inbound_chain(chain, tmp_dir=str(tmp_path), tracker=tracker)
+    assert isinstance(converted[0], segments.Plain)
+    image = converted[1]
+    assert isinstance(image, segments.Image)
+    path = asyncio.run(image.convert_to_file_path())
+    assert os.path.isfile(path)
+    assert path in tracker
+    reply = converted[2]
+    assert isinstance(reply, segments.Reply)
+    assert reply.id == "42"
+    assert reply.message_str == "🖼️ 原图"
+    assert isinstance(reply.chain[1], segments.Image)
+    file_seg = converted[3]
+    assert isinstance(file_seg, segments.File)
+    assert asyncio.run(file_seg.get_file()) == "https://example.com/a.csv"
+
+
+def test_outbound_chain_text_first_then_images_and_local_path_as_base64(tmp_path):
+    png = make_png()
+    local = tmp_path / "card.png"
+    local.write_bytes(png)
+    chain = [
+        segments.Plain("标题"),
+        segments.Image.fromURL("https://example.com/a.png"),
+        segments.Image.fromFileSystem(str(local)),
+        segments.Video.fromURL("https://example.com/v.mp4"),
+        segments.File(name="f.txt", url="https://example.com/f.txt"),
+    ]
+    lb_chain = to_langbot_chain(chain)
+    types = [type(c).__name__ for c in lb_chain.root]
+    assert types == ["Plain", "Image", "Image", "File", "File"]
+    assert lb_chain.root[1].url == "https://example.com/a.png"
+    assert lb_chain.root[2].base64.startswith("data:image/png;base64,")
+    assert lb_chain.root[3].name == "v.mp4"
+    assert lb_chain.root[3].url == "https://example.com/v.mp4"
+    assert lb_chain.root[4].url == "https://example.com/f.txt"
+
+
+def test_langbot_event_fields_and_cleanup(tmp_path):
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    png = make_png()
+    ctx = FakeEventContext(
+        lb_message.MessageChain(
+            [
+                lb_message.Image(base64=data_url(png)),
+                lb_message.Plain(text="/登记原图 备注"),
+            ]
+        )
+    )
+    event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b1", tmp_dir=core.tmp_dir)
+    assert event.message_str == "/登记原图 备注"
+    assert event.get_group_id() == "10001"
+    assert event.get_sender_id() == "20002"
+    assert event.get_sender_name() == "tester"
+    assert event.is_admin() is True
+    assert event.unified_msg_origin == "langbot:b1:group_10001"
+    assert len(event.message_obj.message) == 2
+    # 解析产生的临时文件在 cleanup 后删除
+    img = event.message_obj.message[0]
+    path = asyncio.run(img.convert_to_file_path())
+    assert os.path.isfile(path)
+    event.cleanup()
+    assert not os.path.exists(path)
+    asyncio.run(core.terminate())
+
+
+@pytest.mark.asyncio
+async def test_tool_event_sends_to_session_target(tmp_path):
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    session = SimpleNamespace(
+        launcher_type=SimpleNamespace(value="group"),
+        launcher_id="8888",
+        sender_id="7777",
+        bot_uuid="bot-1",
+    )
+    event = ToolEvent(plugin, session, core.config, bot_uuid="bot-1", tmp_dir=core.tmp_dir)
+    await event.send_result(event.plain_result("hello"))
+    assert plugin.sent_messages
+    sent = plugin.sent_messages[0]
+    assert sent["bot_uuid"] == "bot-1"
+    assert sent["target_type"] == "group"
+    assert sent["target_id"] == "8888"
+    assert str(sent["message_chain"]) == "hello"
+    await core.terminate()
+
+
+# ----------------------------------------------------------------------
+# 投递服务不变量
+# ----------------------------------------------------------------------
+
+
+class FakeDeliveryHost:
+    def __init__(self, tmp_path, *, prepared=None):
+        self.tmp_dir = str(tmp_path)
+        self.prepared = prepared
+        self.remembered = []
+        self.captions = []
+        self.removed = []
+        self.delivery_config = ("auto", 1920, 85, "query")
+        self._scaled_cooling = False
+
+    def _event_already_sent(self, event):
+        return bool(getattr(event, "_image_trace_sent", False))
+
+    def _remember_blocks(self, event, blocks):
+        self.remembered.append(blocks)
+
+    def _remember_sent_caption(self, event, caption, blocks):
+        self.captions.append((caption, blocks))
+
+    def _mark_event_sent(self, event):
+        event._image_trace_sent = True
+
+    def _mention_prefix(self, event):
+        return []
+
+    def _remove_quiet(self, path):
+        self.removed.append(path)
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+    def _delivery_config(self):
+        return self.delivery_config
+
+    async def _url_delivery_plan(self, image_blocks, max_side, mode, *, quality=85, scaled_url_style="query"):
+        urls = []
+        evidences = []
+        for block in image_blocks:
+            urls.append(str(block.get("url") or ""))
+            evidences.append(CompressionEvidence.ORIGINAL)
+        return urls, evidences
+
+    async def _prepare_delivery_blocks(self, image_blocks, *, compress):
+        if self.prepared is None:
+            return None
+        return list(self.prepared)
+
+    def _mark_compressed_captions(self, blocks, evidences):
+        for block, evidence in zip(blocks, evidences, strict=False):
+            if evidence is CompressionEvidence.COMPRESSED:
+                block["text"] = "已压缩"
+            else:
+                block["text"] = "原图"
+
+
+class FakeDeliveryEvent:
+    def __init__(self, *, fail_times=0, fail_exc=None):
+        self.replies = []
+        self.fail_times = fail_times
+        self.fail_exc = fail_exc or TimeoutError("timeout")
+        self._image_trace_sent = False
+
+    async def reply_chain(self, chain):
+        self.replies.append(chain)
+        if len(self.replies) <= self.fail_times:
+            raise self.fail_exc
+
+
+class ActionFailed(Exception):
+    """模拟协议端明确失败（类名命中 classify_send_error 的明确失败表）。"""
+
+
+@pytest.mark.asyncio
+async def test_delivery_auto_sends_once_and_remembers_caption(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    event = FakeDeliveryEvent()
+    service = DeliveryService(host, host._delivery_config)
+    blocks = [{"url": "https://example.com/a.png", "file_name": "a.png"}]
+    await service.deliver(event, "标题", blocks)
+    assert len(event.replies) == 1
+    chain = event.replies[0]
+    assert isinstance(chain[0], segments.Plain)
+    assert isinstance(chain[-1], segments.Image)
+    assert chain[0].text == "标题"
+    assert event._image_trace_sent is True
+    assert host.captions and host.captions[0][0] == "标题"
+    # 同一事件第二次投递被去重
+    await service.deliver(event, "标题2", blocks)
+    assert len(event.replies) == 1
+
+
+@pytest.mark.asyncio
+async def test_delivery_unknown_error_does_not_resend(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    event = FakeDeliveryEvent(fail_times=99, fail_exc=TimeoutError("timeout"))
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://example.com/a.png"}])
+    assert len(event.replies) == 1
+    assert event._image_trace_sent is True
+    assert host.captions
+
+
+@pytest.mark.asyncio
+async def test_delivery_definite_failure_falls_back_to_url_chain(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    event = FakeDeliveryEvent(fail_times=1, fail_exc=ActionFailed("send failed"))
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://example.com/a.png"}])
+    assert len(event.replies) == 2
+    first, second = event.replies
+    assert isinstance(first[-1], segments.Image) and first[-1].data
+    assert isinstance(second[-1], segments.Image) and second[-1].url == "https://example.com/a.png"
+
+
+@pytest.mark.asyncio
+async def test_delivery_compressed_caption_only_with_evidence(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), True)])
+    event = FakeDeliveryEvent()
+    service = DeliveryService(host, host._delivery_config)
+    blocks = [{"url": "https://example.com/a.png", "file_name": "a.png"}]
+    await service.deliver(event, "标题", blocks, mark_compressed=True)
+    assert "已压缩" in event.replies[0][0].text
+    # 调用方原始块不被改写（本批使用副本）
+    assert "text" not in blocks[0]
+
+
+@pytest.mark.asyncio
+async def test_delivery_cleans_owned_temp_files(tmp_path):
+    tmp_file = tmp_path / "owned.jpg"
+    tmp_file.write_bytes(make_png())
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    event = FakeDeliveryEvent()
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(
+        event,
+        "标题",
+        [{"path": str(tmp_file), "_tmp_owned": True}],
+    )
+    assert str(tmp_file) in host.removed
+    assert not tmp_file.exists()
+
+
+# ----------------------------------------------------------------------
+# 端到端：登记原图 → 溯源
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_register_then_trace_flow(tmp_path):
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    plugin.core = core
+    await core.initialize()
+    png = make_png()
+
+    # 1) 登记原图
+    ctx = FakeEventContext(
+        lb_message.MessageChain(
+            [lb_message.Image(base64=data_url(png)), lb_message.Plain(text="/登记原图 测试原图")]
+        )
+    )
+    event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b", tmp_dir=core.tmp_dir)
+    parsed = parse_command(event.message_str, "/")
+    ctx.prevent_default()
+    await dispatch(core, event, *parsed)
+    assert ctx.prevented is True
+    assert core.library.count() == 1
+    assert "已登记原图 #1" in str(ctx.replies[-1])
+    event.cleanup()
+
+    # 2) 溯源命中并回传图片
+    ctx2 = FakeEventContext(
+        lb_message.MessageChain(
+            [lb_message.Image(base64=data_url(png)), lb_message.Plain(text="/溯源")]
+        )
+    )
+    event2 = LangBotEvent(plugin, ctx2, core.config, bot_uuid="b", tmp_dir=core.tmp_dir)
+    parsed2 = parse_command(event2.message_str, "/")
+    await dispatch(core, event2, *parsed2)
+    assert len(ctx2.replies) == 1
+    chain = ctx2.replies[0]
+    assert "哈希比对成功" in str(chain)
+    assert any(isinstance(comp, lb_message.Image) for comp in chain)
+    event2.cleanup()
+    await core.terminate()
+
+
+@pytest.mark.asyncio
+async def test_event_listener_component_dispatches_and_prevents_default(tmp_path):
+    from components.event_listener.default import ImageTraceEventListener
+
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    plugin.core = core
+    listener = ImageTraceEventListener()
+    listener.plugin = plugin
+    await listener.initialize()
+
+    png = make_png()
+    ctx = FakeEventContext(
+        lb_message.MessageChain(
+            [lb_message.Image(base64=data_url(png)), lb_message.Plain(text="/登记原图 监听器")]
+        )
+    )
+    handler = listener.registered_handlers[events.GroupMessageReceived][0]
+    await handler(ctx)
+    assert ctx.prevented is True
+    assert "已登记原图 #1" in str(ctx.replies[-1])
+    await core.terminate()
+
+
+@pytest.mark.asyncio
+async def test_tool_component_sends_random_media_result(tmp_path):
+    from components.tools.send_random_media import SendRandomMedia
+
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    plugin.core = core
+    tool = SendRandomMedia()
+    tool.plugin = plugin
+    session = SimpleNamespace(
+        launcher_type=SimpleNamespace(value="person"),
+        launcher_id="9001",
+        sender_id="9001",
+        bot_uuid="bot-9",
+    )
+
+    async def fake_send(event, directory=None, content_type=None):
+        yield event.plain_result("随机图已发送")
+
+    core.controllers.random.send_random_media = fake_send
+    result = await tool.call({"directory": "风景"}, session, 1)
+    assert result == "随机图已发送"
+    assert plugin.sent_messages
+    assert plugin.sent_messages[0]["target_type"] == "person"
+    assert plugin.sent_messages[0]["target_id"] == "9001"
+    await core.terminate()
