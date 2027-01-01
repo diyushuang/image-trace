@@ -2,9 +2,9 @@ apiVersion: v1
 kind: Plugin
 metadata:
   author: diyushuang
-  name: langbot-image-trace
-  repository: https://github.com/diyushuang/langbot-image-trace
-  version: 1.0.4
+  name: image-trace
+  repository: https://github.com/diyushuang/image-trace
+  version: 1.0.5
   icon: assets/icon.png
   description:
     en_US: 'Trace forwarded images back to their originals in group chats: pHash +

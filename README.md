@@ -50,15 +50,15 @@
 
 ### 从 GitHub 链接安装的完整流程（LangBot 4.12+）
 
-仓库地址：`https://github.com/diyushuang/langbot-image-trace`（`main` 分支）。**仓库名必须与 `manifest.yaml` 的 `metadata.name` 一致**（均为 `langbot-image-trace`）：LangBot 的安装弹窗会按 `owner/repo` 请求插件权限接口，名称不一致会 404，弹窗只显示「需要确认插件权限」和一个无效的「重试」按钮。
+仓库地址：`https://github.com/diyushuang/image-trace`（`main` 分支）。**仓库名必须与 `manifest.yaml` 的 `metadata.name` 一致**（均为 `image-trace`）：LangBot 的安装弹窗会按 `owner/repo` 请求插件权限接口，名称不一致会 404，弹窗只显示「需要确认插件权限」和一个无效的「重试」按钮。插件安装身份为 `diyushuang/image-trace`，与早期版本一致，覆盖安装/升级不会重置配置和已确认的权限。
 
-1. 在 LangBot WebUI「插件 → 添加插件 → GitHub」中填入 `https://github.com/diyushuang/langbot-image-trace`（或 `diyushuang/langbot-image-trace`），选择 `main` 分支，提交安装；
-2. 等待任务完成。新装插件在 LangBot 中**一律先停用并等待权限确认**（GitHub 安装不支持自动确认，只有市场安装/初始化向导的 `auto_confirm_permissions` 可以一步确认）；
-3. 安装弹窗会显示「需要确认插件权限」并内嵌「插件权限」面板。本插件声明为空权限（`permissions: {capabilities: [], workspace_operations: []}`），无需勾选，直接点击面板右上角的「授权」→ 确认即可；如果面板仍显示「重试」，请刷新页面后到「插件 → 图片溯源 → 插件权限」中点击「授权」（并确认没有旧名字 `diyushuang/image-trace` 或 `diyushuang/langbot_plugin_image_trace` 的残留安装）；
+1. 在 LangBot WebUI「插件 → 添加插件 → GitHub」中填入 `https://github.com/diyushuang/image-trace`（或 `diyushuang/image-trace`），选择 `main` 分支，提交安装；
+2. 等待任务完成。**首次安装**时插件在 LangBot 中一律先停用并等待权限确认（GitHub 安装不支持自动确认，只有市场安装/初始化向导的 `auto_confirm_permissions` 可以一步确认）；已有 `diyushuang/image-trace` 安装的升级会保留启用状态与配置；
+3. 首次安装的弹窗会显示「需要确认插件权限」并内嵌「插件权限」面板。本插件声明为空权限（`permissions: {capabilities: [], workspace_operations: []}`），无需勾选，直接点击面板右上角的「授权」→ 确认即可；如果面板仍显示「重试」，请刷新页面后到「插件 → 图片溯源 → 插件权限」中点击「授权」；
 4. 授权后插件自动启动。再到目标机器人的「事件路由 → 插件」中启用本插件（启用后事件监听器才会收到消息）；
 5. 在聊天中发送 `/溯源帮助` 验证。
 
-> 手动上传 `lbp build` 生成的 `.lbpkg` 包流程相同：安装完成后同样需要点一次「授权」。如果之前装过旧仓库名/旧插件名的版本，请先在插件列表删除旧安装，避免同一插件出现两个安装条目。
+> 手动上传 `lbp build` 生成的 `.lbpkg` 包流程相同。如果之前装过其他名字的残留安装（如 `diyushuang/langbot_plugin_image_trace` 或 `diyushuang/langbot-image-trace`），请先在插件列表删除，避免同一插件出现多个安装条目。
 
 > 若使用 LLM 工具 `sendRandomMedia`，还需在 Agent / 聊天的工具选择中启用该插件工具。
 
@@ -172,6 +172,7 @@ lbp build
 - **AI 复核不生效**：需要同时填写 `basic_ai_verify_base_url` 与 `basic_ai_verify_model`（模型需支持图片输入），并按接口要求填写 `basic_ai_verify_api_key`。
 - **安装后提示「待确认权限」且没有授权按钮**：旧版本 LangBot 的权限确认按钮只在插件声明的权限可授予时出现；本插件 1.0.1 起声明为空权限，确认框里无需勾选任何能力，直接点「授权」即可。若仍无按钮，请确认当前账号角色为 owner / admin / developer（需要 `resource.manage`）。
 - **`/随机视频` 收到的是文件卡片**：LangBot 标准消息组件没有 Video 类型，视频以 `File` 组件发送。
+- **QQ 官方机器人报 `Failed to upload media: HTTP 400 ... 850027 富媒体文件上传超时`**：这是 QQ 富媒体上传接口明确拒绝了图片（常见于图片过大/动图或平台侧超时）。1.0.5 起会把带 HTTP 状态的平台报错误判为「明确失败」并自动兜底：优先把图片重压成小体积静态 JPEG（1024px / q70 / 400KB，动图取首帧）重试一次，再尝试直链图片；全部失败时会补发一条失败提示。若仍频繁超时，可在配置中调小 `delivery_napcat_max_side` / `delivery_napcat_quality`，并开启 `random_media_send_thumbnail`。
 
 ## 许可证
 

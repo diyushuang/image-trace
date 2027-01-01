@@ -11,10 +11,15 @@
 与 AstrBot 版的差异：LangBot 统一通过消息链发送（`event.reply_chain`），
 不再有 OneBot 原生直发与 QQ 官方上传接管通道；通道配置中的
 `auto` / `bytes` 走本地压缩字节链，`url` / `url-scaled` / `native` 走直链链。
+
+QQ 官方机器人常见 `HTTP 400 850027 富媒体文件上传超时`：这是平台明确拒绝，
+但错误文案里带「超时」二字，不能被误判为结果未知。确认明确失败后会依次
+尝试小图重压（1024px / q70 / 400KB，动图取首帧）与直链图片兜底。
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 
 from .. import segments as Comp
@@ -22,11 +27,12 @@ from ..image_delivery import (
     CompressionEvidence,
     SendOutcome,
     classify_send_error,
+    prepare_upload_safe_bytes,
 )
 from ..log import logger
 
-# 平台适配器抛出的明确失败文案（HTTP 4xx/5xx、上传失败等）；超时类不算明确失败
-_PLATFORM_FAILURE_MARKERS = (
+# 平台适配器返回的明确失败（HTTP 4xx/5xx、上传被拒等）
+_HTTP_FAILURE_MARKERS = (
     "failed to upload media",
     "failed to send rich media",
     "failed to send private message",
@@ -35,22 +41,61 @@ _PLATFORM_FAILURE_MARKERS = (
     "http 4",
     "http 5",
     "bad request",
+    "40034003",
+    "850027",
+    "上传超时",
+)
+_OTHER_FAILURE_MARKERS = (
     "file size",
     "too large",
     "unsupported",
     "permission_denied",
     "permission denied",
 )
+# 客户端侧超时（结果未知，不能重发）
+_CLIENT_TIMEOUT_MARKERS = (
+    "timed out",
+    "timedout",
+    "time out",
+    "read timeout",
+    "connect timeout",
+    "connecttimeout",
+    "readtimeout",
+    "超时",
+)
+_UPLOAD_TIMEOUT_MARKERS = (
+    "850027",
+    "40034003",
+    "上传超时",
+    "failed to upload media",
+    "upload timeout",
+)
 
 
 def _is_definite_failure(exc: BaseException) -> bool:
-    """判断异常是否代表「消息确定未送达」，只有这种情况才允许回退重试。"""
+    """判断异常是否代表「消息确定未送达」，只有这种情况才允许回退重试。
+
+    注意顺序：平台 HTTP 报错（如 `Failed to upload media: HTTP 400 ... 上传超时`）
+    虽然文案含「超时」，但平台已明确返回 4xx，属于确定失败；只有客户端侧超时
+    （TimeoutError / "timed out" 且没有 HTTP 状态）才按结果未知处理。
+    """
     if classify_send_error(exc) is SendOutcome.FAILED:
         return True
     text = str(exc).lower()
-    if any(hint in text for hint in ("timeout", "timed out", "timedout", "time out", "超时")):
+    if any(marker in text for marker in _HTTP_FAILURE_MARKERS):
+        return True
+    if any(marker in text for marker in _OTHER_FAILURE_MARKERS):
+        return True
+    if any(hint in text for hint in _CLIENT_TIMEOUT_MARKERS):
         return False
-    return any(marker in text for marker in _PLATFORM_FAILURE_MARKERS)
+    return False
+
+
+def _is_upload_timeout(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    text = str(exc).lower()
+    return any(marker in text for marker in _UPLOAD_TIMEOUT_MARKERS)
 
 
 class DeliveryService:
@@ -131,26 +176,37 @@ class DeliveryService:
                 image_index += 1
         return chain
 
-    async def _try_send(self, host, event, chain: list, record_blocks: list[dict]) -> SendOutcome:
-        """发送一条消息链并记账；返回三态结果。"""
+    async def _try_send(
+        self, host, event, chain: list, record_blocks: list[dict]
+    ) -> tuple[SendOutcome, Exception | None]:
+        """发送一条消息链并记账；返回 (三态结果, 异常)。"""
         try:
             await event.reply_chain(chain)
         except Exception as exc:
-            outcome = classify_send_error(exc)
-            definite = _is_definite_failure(exc)
-            if definite:
+            if _is_definite_failure(exc):
                 logger.warning(f"图片回传明确失败: {type(exc).__name__}: {exc}")
-                return SendOutcome.FAILED
+                return SendOutcome.FAILED, exc
             # 结果未知（超时等）：请求可能已送达，按已送达记账，绝不重发
             logger.warning(
                 f"图片回传结果未知（按已送达处理、不重发）: {type(exc).__name__}: {exc}"
             )
             host._mark_event_sent(event)
             host._remember_sent_caption(event, self._chain_text(chain), record_blocks)
-            return outcome
+            return classify_send_error(exc), exc
         host._mark_event_sent(event)
         host._remember_sent_caption(event, self._chain_text(chain), record_blocks)
-        return SendOutcome.SENT
+        return SendOutcome.SENT, None
+
+    async def _notify_failure(self, event, exc: Exception | None) -> None:
+        """所有兜底都失败后补一条简短失败提示（不重复配文，只报原因）。"""
+        if _is_upload_timeout(exc):
+            text = "⚠️ 图片发送失败：平台富媒体上传超时，已自动压缩重试仍未成功，请稍后再试"
+        else:
+            text = "⚠️ 图片发送失败：平台拒绝了图片消息，请查看机器人日志"
+        try:
+            await event.reply_chain([Comp.Plain(text)])
+        except Exception as notify_exc:
+            logger.debug(f"发送失败提示也未成功: {notify_exc}")
 
     async def deliver(
         self,
@@ -190,6 +246,10 @@ class DeliveryService:
             ]
             url_plan: tuple[list[str], list] | None = None
             has_path = any(block.get("path") for block in image_blocks)
+            prepared_normal: list[tuple[bytes, bool]] | None = None
+            prepared_normal_loaded = False
+            prepared_small: list[tuple[bytes, bool]] | None = None
+            prepared_small_loaded = False
 
             async def ensure_url_plan():
                 nonlocal url_plan
@@ -205,11 +265,50 @@ class DeliveryService:
                         host._mark_compressed_captions(work_blocks, url_plan[1])
                 return url_plan
 
-            async def send_bytes_chain(*, include_text: bool) -> SendOutcome | None:
-                """本地压缩字节链；准备失败返回 None（未尝试发送）。"""
-                prepared = await host._prepare_delivery_blocks(image_blocks, compress=True)
-                if prepared is None:
+            async def get_normal_prepared():
+                nonlocal prepared_normal, prepared_normal_loaded
+                if not prepared_normal_loaded:
+                    prepared_normal = await host._prepare_delivery_blocks(
+                        image_blocks, compress=True
+                    )
+                    prepared_normal_loaded = True
+                return prepared_normal
+
+            async def get_small_prepared():
+                """小图重压兜底：1024px / q70 / 400KB，动图取首帧转静态 JPEG。"""
+                nonlocal prepared_small, prepared_small_loaded
+                if prepared_small_loaded:
+                    return prepared_small
+                prepared_small_loaded = True
+                result: list[tuple[bytes, bool]] = []
+                try:
+                    for block in image_blocks:
+                        data = await host._load_delivery_bytes(block, validate=False)
+                        if data is None:
+                            return None
+                        small = await asyncio.to_thread(
+                            prepare_upload_safe_bytes,
+                            data,
+                            1024,
+                            70,
+                            target_bytes=400 * 1024,
+                        )
+                        if small is None:
+                            return None
+                        result.append(small)
+                except Exception as exc:
+                    logger.debug(f"小图重压准备失败: {exc}")
                     return None
+                prepared_small = result
+                return prepared_small
+
+            async def send_bytes_chain(
+                *, include_text: bool
+            ) -> tuple[SendOutcome | None, Exception | None]:
+                """本地压缩字节链；准备失败返回 (None, None)（未尝试发送）。"""
+                prepared = await get_normal_prepared()
+                if prepared is None:
+                    return None, None
                 evidences = [
                     CompressionEvidence.COMPRESSED
                     if compressed
@@ -231,50 +330,104 @@ class DeliveryService:
                 )
                 return await self._try_send(host, event, chain, record_blocks)
 
+            async def send_small_bytes_chain() -> tuple[SendOutcome | None, Exception | None]:
+                """小图重压兜底链（只发图片）；明确失败时短延迟重试一次。"""
+                prepared = await get_small_prepared()
+                if prepared is None:
+                    return None, None
+                chain = self._build_bytes_chain(
+                    host,
+                    event,
+                    "",
+                    work_blocks,
+                    prepared,
+                    include_text=False,
+                )
+                outcome, exc = await self._try_send(host, event, chain, record_blocks)
+                if outcome is SendOutcome.FAILED:
+                    # 明确失败说明图片未送达，短暂等待后重试一次是安全的
+                    await asyncio.sleep(0.8)
+                    outcome, exc = await self._try_send(host, event, chain, record_blocks)
+                return outcome, exc
+
+            async def send_url_chain(
+                *, include_text: bool
+            ) -> tuple[SendOutcome, Exception | None]:
+                plan = await ensure_url_plan()
+                chain = self._build_url_chain(
+                    host, event, header if include_text else "", work_blocks, plan,
+                    include_text=include_text,
+                )
+                return await self._try_send(host, event, chain, record_blocks)
+
             # 1) 直链模式：url / url-scaled（无本地图块时）/ native
             if mode in {"url", "url-scaled", "native"} and not (
                 mode == "url-scaled" and has_path and allow_local_fallback
             ):
-                plan = await ensure_url_plan()
-                chain = self._build_url_chain(host, event, header, work_blocks, plan)
-                outcome = await self._try_send(host, event, chain, record_blocks)
+                outcome, exc = await send_url_chain(include_text=True)
                 if outcome is not SendOutcome.FAILED:
                     return
                 if not allow_local_fallback:
+                    await self._notify_failure(event, exc)
                     return
-                # 直链明确失败：改用本地压缩字节链（只发图片，避免重复配文）
-                outcome = await send_bytes_chain(include_text=False)
+                outcome, exc2 = await send_bytes_chain(include_text=False)
                 if outcome is not None and outcome is not SendOutcome.FAILED:
                     return
+                outcome, exc3 = await send_small_bytes_chain()
+                if outcome is not None and outcome is not SendOutcome.FAILED:
+                    return
+                await self._notify_failure(event, exc3 or exc2 or exc)
                 return
 
             # 2) auto / bytes（以及 url-scaled 含本地图块）：本地压缩字节链
             if allow_local_fallback:
-                outcome = await send_bytes_chain(include_text=True)
+                outcome, exc = await send_bytes_chain(include_text=True)
                 if outcome is not None:
                     if outcome is not SendOutcome.FAILED:
                         return
-                    # 字节链明确失败（常见于平台拒绝 base64/体积超限）：改发直链图片
-                    logger.warning("本地压缩字节链发送失败，改用 URL 消息链兜底")
-                    if any(block.get("url") for block in image_blocks):
-                        plan = await ensure_url_plan()
-                        chain = self._build_url_chain(
-                            host, event, "", work_blocks, plan, include_text=False
-                        )
-                        outcome = await self._try_send(host, event, chain, record_blocks)
-                        if outcome is not SendOutcome.FAILED:
+                    # 字节链明确失败：上传超时优先小图重压，其它失败优先换直链
+                    if _is_upload_timeout(exc):
+                        outcome2, exc2 = await send_small_bytes_chain()
+                        if outcome2 is not None and outcome2 is not SendOutcome.FAILED:
                             return
+                        if any(block.get("url") for block in image_blocks):
+                            outcome3, exc3 = await send_url_chain(include_text=False)
+                            if outcome3 is not SendOutcome.FAILED:
+                                return
+                            await self._notify_failure(event, exc3 or exc2 or exc)
+                            return
+                        await self._notify_failure(event, exc2 or exc)
+                        return
+                    if any(block.get("url") for block in image_blocks):
+                        outcome2, exc2 = await send_url_chain(include_text=False)
+                        if outcome2 is not SendOutcome.FAILED:
+                            return
+                        outcome3, exc3 = await send_small_bytes_chain()
+                        if outcome3 is not None and outcome3 is not SendOutcome.FAILED:
+                            return
+                        await self._notify_failure(event, exc3 or exc2 or exc)
+                        return
+                    outcome3, exc3 = await send_small_bytes_chain()
+                    if outcome3 is not None and outcome3 is not SendOutcome.FAILED:
+                        return
+                    await self._notify_failure(event, exc3 or exc)
                     return
 
             # 3) 最后兜底：URL 消息链（含配文；字节链未尝试时使用）
             if host._event_already_sent(event):
                 return
-            plan = await ensure_url_plan()
-            chain = self._build_url_chain(host, event, header, work_blocks, plan)
-            outcome = await self._try_send(host, event, chain, record_blocks)
+            outcome, exc = await send_url_chain(include_text=True)
             if outcome is SendOutcome.FAILED and allow_local_fallback:
                 # URL 链明确失败（如平台拉不到图床直链）：再尝试本地压缩字节链
-                await send_bytes_chain(include_text=False)
+                outcome2, exc2 = await send_bytes_chain(include_text=False)
+                if outcome2 is not None and outcome2 is not SendOutcome.FAILED:
+                    return
+                outcome3, exc3 = await send_small_bytes_chain()
+                if outcome3 is not None and outcome3 is not SendOutcome.FAILED:
+                    return
+                await self._notify_failure(event, exc3 or exc2 or exc)
+            elif outcome is SendOutcome.FAILED:
+                await self._notify_failure(event, exc)
         finally:
             for owned in owned_paths:
                 host._remove_quiet(owned)

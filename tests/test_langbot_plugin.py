@@ -334,6 +334,9 @@ class FakeDeliveryHost:
             return None
         return list(self.prepared)
 
+    async def _load_delivery_bytes(self, block, *, validate=False):
+        return make_png((40, 160, 80), (320, 240))
+
     def _mark_compressed_captions(self, blocks, evidences):
         for block, evidence in zip(blocks, evidences, strict=False):
             if evidence is CompressionEvidence.COMPRESSED:
@@ -429,6 +432,30 @@ async def test_delivery_platform_http_error_falls_back_to_image_only_url_chain(t
     # 回退链只补发图片，避免配文重复
     assert len(second) == 1
     assert isinstance(second[0], segments.Image) and second[0].url == "https://example.com/a.png"
+
+
+@pytest.mark.asyncio
+async def test_delivery_qq_upload_timeout_retries_with_small_image(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    event = FakeDeliveryEvent(
+        fail_times=1,
+        fail_exc=RuntimeError(
+            'Failed to upload media: HTTP 400 {"message":"富媒体文件上传超时",'
+            '"code":850027,"err_code":40034003}'
+        ),
+    )
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://example.com/a.png"}])
+    assert len(event.replies) == 2
+    first, second = event.replies
+    assert isinstance(first[0], segments.Plain)
+    assert isinstance(first[-1], segments.Image) and first[-1].data
+    # 上传超时兜底：只补发小图，不重复配文
+    assert len(second) == 1
+    assert isinstance(second[0], segments.Image) and second[0].data
+    from image_trace.image_delivery import sniff_image_format
+
+    assert sniff_image_format(second[0].data) == "JPEG"
 
 
 @pytest.mark.asyncio

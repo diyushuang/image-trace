@@ -968,6 +968,53 @@ def prepare_image_bytes(
     return compressed, True
 
 
+def prepare_upload_safe_bytes(
+    data: bytes,
+    max_side: int = 1024,
+    quality: int = 70,
+    *,
+    target_bytes: int = 400 * 1024,
+) -> tuple[bytes, bool] | None:
+    """把任意图片（含动图首帧）压成小体积静态 JPEG，用于平台上传超时后的兜底重试。
+
+    与 prepare_image_bytes 的差别：动图不再原样返回，而是取第一帧转 JPEG；
+    即使原图体积很小也强制重编码，保证输出足够小、上传足够快。
+    """
+    if PILImage is None:
+        return None
+    try:
+        with PILImage.open(io.BytesIO(data)) as image:
+            with contextlib.suppress(Exception):
+                image.seek(0)
+            image = PILImageOps.exif_transpose(image)
+            side = bounded_int(max_side, 1024, 1, 4096)
+            width, height = image.size
+            if max(width, height) > side:
+                scale = side / max(width, height)
+                image = image.resize(
+                    (max(1, round(width * scale)), max(1, round(height * scale))),
+                    PILImage.LANCZOS,
+                )
+            if image.mode in ("RGBA", "LA", "P"):
+                rgba = image.convert("RGBA")
+                background = PILImage.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[-1])
+                image = background
+            elif image.mode != "RGB":
+                image = image.convert("RGB")
+            compressed = _encode_image(
+                image,
+                quality,
+                target_bytes=target_bytes,
+                use_webp=False,
+            )
+    except Exception:
+        return None
+    if not compressed:
+        return None
+    return compressed, True
+
+
 def _encode_image(image, quality: int, *, target_bytes: int, use_webp: bool) -> bytes:
     """按质量阶梯编码；返回最后一次编码结果（体积最小的一档未必是最后一次）。"""
     current = bounded_int(quality, 85, 1, 100)
