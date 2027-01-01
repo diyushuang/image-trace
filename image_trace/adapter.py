@@ -247,6 +247,9 @@ class LangBotEvent(_BaseEvent):
 
         event = event_context.event
         self.raw_event = event
+        # 部分 LangBot 版本/事件模型带 adapter_name（如 qqofficial-omni）；
+        # 没有时回退为通用平台名 langbot
+        self.adapter_name = str(getattr(event, "adapter_name", "") or "")
         self.launcher_type = str(getattr(event, "launcher_type", "") or "")
         self.launcher_id = str(getattr(event, "launcher_id", "") or "")
         self.sender_id = str(getattr(event, "sender_id", "") or "")
@@ -301,6 +304,9 @@ class LangBotEvent(_BaseEvent):
             or getattr(sender, "remark", "")
             or ""
         )
+
+    def get_platform_name(self) -> str:
+        return self.adapter_name or "langbot"
 
     def get_group_id(self) -> str:
         return self.launcher_id if self.launcher_type == "group" else ""

@@ -8,6 +8,7 @@ import contextlib
 import io
 import os
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 from langbot_plugin.api.entities import events
@@ -28,7 +29,8 @@ from image_trace.config.langbot import (
 )
 from image_trace.core import ImageTraceCore
 from image_trace.delivery import DeliveryService
-from image_trace.image_delivery import CompressionEvidence
+from image_trace.delivery.primitives import public_media_url
+from image_trace.image_delivery import CompressionEvidence, DeliveryTarget
 from image_trace.router import dispatch, parse_command
 
 
@@ -289,7 +291,7 @@ async def test_tool_event_sends_to_session_target(tmp_path):
 
 
 class FakeDeliveryHost:
-    def __init__(self, tmp_path, *, prepared=None):
+    def __init__(self, tmp_path, *, prepared=None, offbox=False, flip_offbox_on_hint=False):
         self.tmp_dir = str(tmp_path)
         self.prepared = prepared
         self.remembered = []
@@ -297,9 +299,34 @@ class FakeDeliveryHost:
         self.removed = []
         self.delivery_config = ("auto", 1920, 85, "query")
         self._scaled_cooling = False
+        self.offbox = offbox
+        self.flip_offbox_on_hint = flip_offbox_on_hint
+        self.qq_hint = False
+        self.private_urls: set[str] = set()
 
     def _event_already_sent(self, event):
         return bool(getattr(event, "_image_trace_sent", False))
+
+    def _delivery_target(self, event):
+        return DeliveryTarget(
+            name="qqofficial-omni" if self.offbox else "langbot",
+            direct_send=False,
+            offbox_upload=self.offbox,
+            native_mention=False,
+        )
+
+    def _mark_qq_official_hint(self):
+        self.qq_hint = True
+        if self.flip_offbox_on_hint:
+            self.offbox = True
+
+    def _random_settings(self):
+        return {"base_url": "https://img.example.com", "lan_base_url": ""}
+
+    def _public_media_url(self, url, settings):
+        if not url or any(marker in url for marker in self.private_urls):
+            return None
+        return url
 
     def _remember_blocks(self, event, blocks):
         self.remembered.append(blocks)
@@ -488,6 +515,144 @@ async def test_delivery_cleans_owned_temp_files(tmp_path):
     )
     assert str(tmp_file) in host.removed
     assert not tmp_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_delivery_offbox_auto_prefers_public_url(tmp_path):
+    # QQ 官方等媒体转存平台：auto 且有公网直链时优先 URL 上传，不再先传 base64
+    host = FakeDeliveryHost(tmp_path, prepared=None, offbox=True)
+    event = FakeDeliveryEvent()
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://img.example.com/file/a.jpg"}])
+    assert len(event.replies) == 1
+    chain = event.replies[0]
+    assert isinstance(chain[0], segments.Plain)
+    assert isinstance(chain[-1], segments.Image)
+    assert chain[-1].url == "https://img.example.com/file/a.jpg"
+    assert not chain[-1].data
+
+
+@pytest.mark.asyncio
+async def test_delivery_offbox_without_public_url_uses_bytes(tmp_path):
+    # 直链不是公网可达（内网/私有）：不走必败的 URL 上传，直接本地字节链
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)], offbox=True)
+    host.private_urls.add("img.internal")
+    event = FakeDeliveryEvent()
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "http://img.internal/file/a.jpg"}])
+    assert len(event.replies) == 1
+    chain = event.replies[0]
+    assert isinstance(chain[-1], segments.Image) and chain[-1].data
+
+
+@pytest.mark.asyncio
+async def test_delivery_offbox_url_failure_falls_back_to_bytes_chain(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)], offbox=True)
+    event = FakeDeliveryEvent(
+        fail_times=1,
+        fail_exc=RuntimeError(
+            'Failed to upload media: HTTP 400 {"message":"下载原始文件失败",'
+            '"code":850026,"err_code":40034001}'
+        ),
+    )
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://img.example.com/file/a.jpg"}])
+    assert len(event.replies) == 2
+    first, second = event.replies
+    assert isinstance(first[-1], segments.Image) and first[-1].url
+    # 回退链只补发图片（文字已在首条消息发出）
+    assert len(second) == 1
+    assert isinstance(second[0], segments.Image) and second[0].data
+
+
+@pytest.mark.asyncio
+async def test_delivery_qq_timeout_hint_switches_to_url_fallback(tmp_path):
+    # 未识别平台时先走字节链；850027 报错置位 QQ 官方特征后，回退优先公网直链
+    host = FakeDeliveryHost(
+        tmp_path, prepared=[(make_png(), False)], flip_offbox_on_hint=True
+    )
+    event = FakeDeliveryEvent(
+        fail_times=1,
+        fail_exc=RuntimeError(
+            'Failed to upload media: HTTP 400 {"message":"富媒体文件上传超时",'
+            '"code":850027,"err_code":40034003}'
+        ),
+    )
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://img.example.com/file/a.jpg"}])
+    assert host.qq_hint is True
+    assert len(event.replies) == 2
+    first, second = event.replies
+    assert isinstance(first[-1], segments.Image) and first[-1].data
+    assert len(second) == 1
+    assert isinstance(second[0], segments.Image)
+    assert second[0].url == "https://img.example.com/file/a.jpg"
+
+
+def test_public_media_url_swaps_lan_origin_and_rejects_private(tmp_path):
+    class Host:
+        @staticmethod
+        def _lan_url_hosts(settings):
+            hosts = [urlsplit(settings["lan_base_url"]).hostname]
+            base_host = urlsplit(settings["base_url"]).hostname
+            if base_host:
+                hosts.append(base_host)
+            return tuple(h for h in hosts if h)
+
+    settings = {
+        "base_url": "https://img.example.com",
+        "lan_base_url": "http://img.lan:8080",
+    }
+    host = Host()
+    # 内网直连地址按 base_url 换回公网源
+    assert (
+        public_media_url(host, "http://img.lan:8080/file/a.jpg?x=1", settings)
+        == "https://img.example.com/file/a.jpg?x=1"
+    )
+    # 公网 base 主机本身视为可达
+    assert (
+        public_media_url(host, "https://img.example.com/file/a.jpg", settings)
+        == "https://img.example.com/file/a.jpg"
+    )
+    # 第三方公网直链原样放行
+    assert (
+        public_media_url(host, "https://cdn.example.org/a.jpg", settings)
+        == "https://cdn.example.org/a.jpg"
+    )
+    # 私有地址/内网短名换不出公网源
+    assert public_media_url(host, "http://192.168.1.5/a.jpg", settings) is None
+    assert public_media_url(host, "http://imgbed/a.jpg", settings) is None
+    # base_url 本身是内网时视为不可用
+    lan_only = {
+        "base_url": "http://img.lan:8080",
+        "lan_base_url": "http://img.lan:8080",
+    }
+    assert public_media_url(host, "http://img.lan:8080/file/a.jpg", lan_only) is None
+    assert public_media_url(host, "", settings) is None
+
+
+def test_langbot_event_adapter_name_detects_qqofficial(tmp_path):
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    ctx = FakeEventContext(lb_message.MessageChain([lb_message.Plain(text="/随机图")]))
+    ctx.event.adapter_name = "qqofficial-omni"
+    event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b1", tmp_dir=core.tmp_dir)
+    assert event.get_platform_name() == "qqofficial-omni"
+    assert core._delivery_target(event).offbox_upload is True
+    event.cleanup()
+    asyncio.run(core.terminate())
+
+
+def test_core_mark_qq_official_hint_flips_delivery_target(tmp_path):
+    plugin = FakePlugin()
+    core = ImageTraceCore(plugin, build_nested_config({}), str(tmp_path))
+    ctx = FakeEventContext(lb_message.MessageChain([lb_message.Plain(text="/随机图")]))
+    event = LangBotEvent(plugin, ctx, core.config, bot_uuid="b1", tmp_dir=core.tmp_dir)
+    assert core._delivery_target(event).offbox_upload is False
+    core._mark_qq_official_hint()
+    assert core._delivery_target(event).offbox_upload is True
+    event.cleanup()
+    asyncio.run(core.terminate())
 
 
 # ----------------------------------------------------------------------

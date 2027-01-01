@@ -7,6 +7,7 @@ LangBot 适配后不再有 OneBot 原生直发，这里只保留与平台无关�
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import urlsplit
 
 from ..common import COMPRESS_CONCURRENCY
 from ..features import image_bytes_ok
@@ -15,11 +16,13 @@ from ..image_delivery import (
     build_original_url,
     build_scaled_url,
     compression_evidence,
+    is_public_http_url,
     is_scaling_needed,
     prepare_image_bytes,
     sniff_image_format,
 )
 from ..log import logger
+from ..random_media import swap_url_origin
 
 # 本地字节直传的安全上限：base64 编码后约 4.7MB，低于 QQ 官方 5MB 限制
 MAX_LOCAL_SEND_BYTES = 3.5 * 1024 * 1024
@@ -28,6 +31,52 @@ MAX_LOCAL_SEND_BYTES = 3.5 * 1024 * 1024
 def mention_prefix(host, event) -> list:
     """回传链开头的 @ 前缀；LangBot 统一不加 @，保持配文干净。"""
     return []
+
+
+def public_media_url(host, url: str, settings: dict) -> str | None:
+    """把图床直链换成「外部服务器下载得到」的公网地址；换不出来返回 None。
+
+    QQ 官方等平台按 URL 上传时由腾讯服务器下载：内网直连（lan_base_url）只是
+    图床与插件之间的便利通道，对外正源是 base_url，故命中内网主机时按
+    base_url 换源（只换协议+主机端口，路径与查询串原样保留）。
+
+    判定不能只看 IP 段：有些部署会把云厂商分配的公网段 IP 当作内网直连地址，
+    句法检查会把它当公网地址放行。因此以配置为准：
+    1. 命中内网直连主机（lan_base_url）→ 按 base_url 换回公网源；
+    2. 换完仍落在内网主机上（说明 base_url 本身就配成了内网）→ 不可用；
+    3. 与 base_url 同主机 → 视为公网直链（配置已声明它是公网站点）；
+    4. 其余第三方主机 → 退化为句法判断（公网域名/公网 IP 放行）。
+    """
+    if not url:
+        return None
+    base = str(settings.get("base_url") or "").strip()
+    lan_hosts = host._lan_url_hosts(settings)
+    candidate = swap_url_origin(url, base, lan_hosts) if lan_hosts else url
+    try:
+        hostname = (urlsplit(candidate).hostname or "").lower()
+    except ValueError:
+        return None
+    # 只与「内网地址的主机」比，不能与整个 _lan_url_hosts 比——后者里头还
+    # 包含公网 base 的主机（换源后正是要落到它上面）
+    lan_host = ""
+    lan_base = str(settings.get("lan_base_url") or "").strip()
+    if lan_base:
+        try:
+            lan_host = (urlsplit(lan_base).hostname or "").lower()
+        except ValueError:
+            lan_host = ""
+    if lan_host and hostname == lan_host:
+        # 换源后仍是内网主机：腾讯服务器访问不到，别发出一次必败的上传
+        return None
+    base_host = ""
+    if base:
+        try:
+            base_host = (urlsplit(base).hostname or "").lower()
+        except ValueError:
+            base_host = ""
+    if base_host and hostname == base_host:
+        return candidate
+    return candidate if is_public_http_url(candidate) else None
 
 
 def mark_compressed_captions(host, blocks: list[dict], evidences: list[CompressionEvidence]) -> None:

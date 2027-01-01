@@ -12,9 +12,11 @@
 不再有 OneBot 原生直发与 QQ 官方上传接管通道；通道配置中的
 `auto` / `bytes` 走本地压缩字节链，`url` / `url-scaled` / `native` 走直链链。
 
-QQ 官方机器人常见 `HTTP 400 850027 富媒体文件上传超时`：这是平台明确拒绝，
-但错误文案里带「超时」二字，不能被误判为结果未知。确认明确失败后会依次
-尝试小图重压（1024px / q70 / 400KB，动图取首帧）与直链图片兜底。
+QQ 官方机器人（媒体经腾讯服务器转存）常见 `HTTP 400 850027 富媒体文件上传超时`
+（官方文档错误码 850027 = 发送数据超时，建议稍后重试）：这是平台明确拒绝，
+但错误文案里带「超时」二字，不能被误判为结果未知。确认明确失败后会按
+平台特征换通道：有公网直链时优先 URL 上传（请求体极小、腾讯侧下载转存），
+否则依次尝试小图重压（1024px / q70 / 400KB，动图取首帧）与直链兜底。
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from .. import segments as Comp
 from ..image_delivery import (
     CompressionEvidence,
     SendOutcome,
+    build_scaled_url,
     classify_send_error,
     prepare_upload_safe_bytes,
 )
@@ -70,6 +73,11 @@ _UPLOAD_TIMEOUT_MARKERS = (
     "failed to upload media",
     "upload timeout",
 )
+# LangBot 的 QQ 官方富媒体接口独有报错文案（qq_official_api/api.py）
+_QQ_OFFICIAL_ERROR_MARKERS = (
+    "failed to upload media",
+    "failed to send rich media",
+)
 
 
 def _is_definite_failure(exc: BaseException) -> bool:
@@ -98,6 +106,14 @@ def _is_upload_timeout(exc: BaseException | None) -> bool:
     return any(marker in text for marker in _UPLOAD_TIMEOUT_MARKERS)
 
 
+def _is_qq_official_error(exc: BaseException | None) -> bool:
+    """异常是否来自 LangBot 的 QQ 官方富媒体接口（文案为该适配器独有）。"""
+    if exc is None:
+        return False
+    text = str(exc).lower()
+    return any(marker in text for marker in _QQ_OFFICIAL_ERROR_MARKERS)
+
+
 class DeliveryService:
     """统一回传编排；host 为插件核心门面（ImageTraceCore）。"""
 
@@ -111,6 +127,17 @@ class DeliveryService:
         return "\n".join(
             str(seg.text) for seg in chain if isinstance(seg, Comp.Plain) and seg.text
         )
+
+    @staticmethod
+    def _offbox_public_urls(host, image_blocks: list[dict]) -> list[str | None]:
+        """逐图换算出外部平台能下载到的公网直链；换不出来的位置为 None。"""
+        settings = host._random_settings()
+        return [
+            host._public_media_url(str(block.get("url") or ""), settings)
+            if block.get("url")
+            else None
+            for block in image_blocks
+        ]
 
     def _build_url_chain(
         self,
@@ -183,6 +210,9 @@ class DeliveryService:
         try:
             await event.reply_chain(chain)
         except Exception as exc:
+            if _is_qq_official_error(exc):
+                with contextlib.suppress(Exception):
+                    host._mark_qq_official_hint()
             if _is_definite_failure(exc):
                 logger.warning(f"图片回传明确失败: {type(exc).__name__}: {exc}")
                 return SendOutcome.FAILED, exc
@@ -219,7 +249,14 @@ class DeliveryService:
         mark_compressed: bool = False,
         remember_blocks: list[dict] | None = None,
     ) -> None:
-        """按配置选通道发送；只有明确失败才回退到另一条消息链。"""
+        """按配置选通道发送；只有明确失败才回退到另一条消息链。
+
+        QQ 官方（媒体经腾讯服务器转存）特殊处理：该平台 URL 上传只需一次极小
+        的 JSON 请求，由腾讯侧下载转存；二进制直传则把 base64 塞进请求体，体
+        积大或链路慢时容易返回 850027「富媒体文件上传超时」。因此识别为 QQ
+        官方后（事件带 adapter_name，或观测到其独有上传报错后置位），auto 模
+        式在拿到公网直链时优先 URL 上传，失败再依次回退本地字节链与小图重压。
+        """
         host = self.host
         if host._event_already_sent(event):
             logger.warning("本次事件已投递过图片，跳过重复投递")
@@ -250,6 +287,27 @@ class DeliveryService:
             prepared_normal_loaded = False
             prepared_small: list[tuple[bytes, bool]] | None = None
             prepared_small_loaded = False
+            offbox_public: list[str | None] | None = None
+            offbox_public_loaded = False
+
+            def is_offbox() -> bool:
+                """是否媒体经第三方服务器转存的平台（动态读取，含刚置位的特征）。"""
+                return bool(host._delivery_target(event).offbox_upload)
+
+            def get_offbox_public() -> list[str | None]:
+                nonlocal offbox_public, offbox_public_loaded
+                if not offbox_public_loaded:
+                    offbox_public = self._offbox_public_urls(host, image_blocks)
+                    offbox_public_loaded = True
+                return offbox_public
+
+            def offbox_url_ready() -> bool:
+                """QQ 官方 URL 上传前确认每张图都拿得到公网直链。"""
+                if not is_offbox():
+                    return False
+                if not image_blocks:
+                    return True
+                return all(get_offbox_public())
 
             async def ensure_url_plan():
                 nonlocal url_plan
@@ -351,20 +409,59 @@ class DeliveryService:
                 return outcome, exc
 
             async def send_url_chain(
-                *, include_text: bool
-            ) -> tuple[SendOutcome, Exception | None]:
+                *, include_text: bool, require_public: bool = False
+            ) -> tuple[SendOutcome | None, Exception | None]:
+                """URL 直链消息链；require_public 且缺公网直链时返回 (None, None)。"""
                 plan = await ensure_url_plan()
+                urls, evidences = plan
+                if require_public and is_offbox():
+                    public = get_offbox_public()
+                    if not public or not all(public):
+                        return None, None
+                    if mode == "url-scaled":
+                        urls = [
+                            build_scaled_url(
+                                url,
+                                max_side,
+                                quality=quality,
+                                style=scaled_url_style,
+                            )
+                            for url in public
+                        ]
+                    else:
+                        urls = list(public)
+                    plan = (urls, evidences)
                 chain = self._build_url_chain(
-                    host, event, header if include_text else "", work_blocks, plan,
+                    host,
+                    event,
+                    header if include_text else "",
+                    work_blocks,
+                    plan,
                     include_text=include_text,
                 )
                 return await self._try_send(host, event, chain, record_blocks)
 
-            # 1) 直链模式：url / url-scaled（无本地图块时）/ native
+            # 1) 直链模式：url / url-scaled / native
             if mode in {"url", "url-scaled", "native"} and not (
                 mode == "url-scaled" and has_path and allow_local_fallback
             ):
-                outcome, exc = await send_url_chain(include_text=True)
+                outcome, exc = await send_url_chain(
+                    include_text=True, require_public=allow_local_fallback
+                )
+                if outcome is None:
+                    # offbox 且没有可用公网直链：URL 上传必败，文字也还没发，
+                    # 直接改走带配文的本地压缩字节链
+                    if not allow_local_fallback:
+                        await self._notify_failure(event, exc)
+                        return
+                    outcome, exc = await send_bytes_chain(include_text=True)
+                    if outcome is not None and outcome is not SendOutcome.FAILED:
+                        return
+                    outcome, exc2 = await send_small_bytes_chain()
+                    if outcome is not None and outcome is not SendOutcome.FAILED:
+                        return
+                    await self._notify_failure(event, exc2 or exc)
+                    return
                 if outcome is not SendOutcome.FAILED:
                     return
                 if not allow_local_fallback:
@@ -379,28 +476,54 @@ class DeliveryService:
                 await self._notify_failure(event, exc3 or exc2 or exc)
                 return
 
-            # 2) auto / bytes（以及 url-scaled 含本地图块）：本地压缩字节链
+            # 2) auto / bytes（以及 url-scaled 含本地图块）
             if allow_local_fallback:
+                # QQ 官方 auto：有公网直链就优先 URL 上传（请求极小、腾讯侧下载），
+                # 失败再回退本地压缩字节链与小图重压
+                if mode == "auto" and offbox_url_ready():
+                    outcome, exc = await send_url_chain(
+                        include_text=True, require_public=True
+                    )
+                    if outcome is not None and outcome is not SendOutcome.FAILED:
+                        return
+                    outcome, exc2 = await send_bytes_chain(include_text=False)
+                    if outcome is not None and outcome is not SendOutcome.FAILED:
+                        return
+                    outcome, exc3 = await send_small_bytes_chain()
+                    if outcome is not None and outcome is not SendOutcome.FAILED:
+                        return
+                    await self._notify_failure(event, exc3 or exc2 or exc)
+                    return
+
                 outcome, exc = await send_bytes_chain(include_text=True)
                 if outcome is not None:
                     if outcome is not SendOutcome.FAILED:
                         return
-                    # 字节链明确失败：上传超时优先小图重压，其它失败优先换直链
+                    # 字节链明确失败：QQ 官方上传超时（850027）时请求体越小越容易
+                    # 过——先试一次公网直链（若可用），再小图重压；其它失败先换直链。
                     if _is_upload_timeout(exc):
+                        if offbox_url_ready():
+                            outcome_url, exc_url = await send_url_chain(
+                                include_text=False, require_public=True
+                            )
+                            if (
+                                outcome_url is not None
+                                and outcome_url is not SendOutcome.FAILED
+                            ):
+                                return
+                            exc = exc_url or exc
                         outcome2, exc2 = await send_small_bytes_chain()
                         if outcome2 is not None and outcome2 is not SendOutcome.FAILED:
                             return
-                        if any(block.get("url") for block in image_blocks):
-                            outcome3, exc3 = await send_url_chain(include_text=False)
-                            if outcome3 is not SendOutcome.FAILED:
-                                return
-                            await self._notify_failure(event, exc3 or exc2 or exc)
-                            return
                         await self._notify_failure(event, exc2 or exc)
                         return
-                    if any(block.get("url") for block in image_blocks):
-                        outcome2, exc2 = await send_url_chain(include_text=False)
-                        if outcome2 is not SendOutcome.FAILED:
+                    if any(block.get("url") for block in image_blocks) and (
+                        not is_offbox() or offbox_url_ready()
+                    ):
+                        outcome2, exc2 = await send_url_chain(
+                            include_text=False, require_public=is_offbox()
+                        )
+                        if outcome2 is not None and outcome2 is not SendOutcome.FAILED:
                             return
                         outcome3, exc3 = await send_small_bytes_chain()
                         if outcome3 is not None and outcome3 is not SendOutcome.FAILED:
@@ -416,7 +539,12 @@ class DeliveryService:
             # 3) 最后兜底：URL 消息链（含配文；字节链未尝试时使用）
             if host._event_already_sent(event):
                 return
-            outcome, exc = await send_url_chain(include_text=True)
+            outcome, exc = await send_url_chain(
+                include_text=True, require_public=is_offbox() and allow_local_fallback
+            )
+            if outcome is None:
+                await self._notify_failure(event, exc)
+                return
             if outcome is SendOutcome.FAILED and allow_local_fallback:
                 # URL 链明确失败（如平台拉不到图床直链）：再尝试本地压缩字节链
                 outcome2, exc2 = await send_bytes_chain(include_text=False)

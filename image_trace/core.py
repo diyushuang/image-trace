@@ -22,6 +22,7 @@ import json
 import os
 import time
 from collections.abc import AsyncGenerator
+from dataclasses import replace
 from types import SimpleNamespace
 from urllib.parse import unquote, urlparse, urlsplit
 
@@ -75,6 +76,7 @@ from .delivery.primitives import (
     mark_compressed_captions,
     mention_prefix,
     prepare_delivery_blocks,
+    public_media_url,
     url_delivery_plan,
 )
 from .features import (
@@ -231,6 +233,12 @@ class ImageTraceCore:
         # 图床缩放能力冷却截止时刻（time.monotonic 口径，0 表示未观测到拒绝）。
         # 探测到 API 级拒绝（405/501 等）后的一段时间内不再探测缩放版。
         self._scaled_verify_unsupported_until = 0.0
+        # 是否已观测到 QQ 官方富媒体上传接口报错。LangBot 的
+        # PersonMessageReceived/GroupMessageReceived 事件不携带适配器名称，
+        # 首次收到 `Failed to upload media` / `Failed to send rich media message`
+        # 这类 QQ 官方独有报错后置位，后续投递据此按媒体转存平台处理
+        # （优先公网直链 URL 上传、否则先发小图，避免反复撞 850027 上传超时）。
+        self._qq_official_hint = False
         # 图片获取（解析/兜底下载/URL 探测）：事件与消息组件的适配留在本类，
         # 内部只依赖注入的 HTTP 客户端、临时目录与大小上限
         self.image_source = ImageSource(
@@ -552,19 +560,34 @@ class ImageTraceCore:
             hosts.append(base_host)
         return tuple(host for host in hosts if host)
 
-    @staticmethod
-    def _delivery_target(event: AstrMessageEvent) -> DeliveryTarget:
+    def _delivery_target(self, event: AstrMessageEvent) -> DeliveryTarget:
         """当前事件的推送目标画像。
 
         LangBot 统一通过消息链/平台适配器发送，不再使用 OneBot 原生直发或
-        QQ 官方上传接管，因此 direct_send / offbox_upload / native_mention
-        恒为 False，所有平台都走 LangBot 投递路径。
+        QQ 官方上传接管，因此 direct_send / native_mention 恒为 False；
+        offbox_upload 由平台名（若事件带 adapter_name）或已观测到的 QQ 官方
+        上传报错特征决定。
         """
         try:
             platform = str(event.get_platform_name() or "")
         except Exception:
             platform = ""
-        return delivery_target(platform, has_bot=False)
+        target = delivery_target(platform, has_bot=False)
+        if target.offbox_upload or not self._qq_official_hint:
+            return target
+        return replace(target, offbox_upload=True)
+
+    def _mark_qq_official_hint(self) -> None:
+        """观测到 QQ 官方富媒体上传报错后记住平台特征，供后续投递换通道。"""
+        if not self._qq_official_hint:
+            self._qq_official_hint = True
+            logger.info(
+                "检测到 QQ 官方富媒体上传接口报错，后续图片投递将优先公网直链/小图"
+            )
+
+    def _public_media_url(self, url: str, settings: dict) -> str | None:
+        """把图床直链换成外部服务器可下载的公网地址（委托 delivery.primitives）。"""
+        return public_media_url(self, url, settings)
 
     def _random_client(self) -> RandomMediaClient:
         """惰性构造随机图客户端；配置在插件加载时读入，改动后重载生效。"""

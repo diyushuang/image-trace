@@ -50,13 +50,13 @@
 
 ### 从 GitHub 链接安装的完整流程（LangBot 4.12+）
 
-仓库地址：`https://github.com/diyushuang/image-trace`（`main` 分支）。**仓库名必须与 `manifest.yaml` 的 `metadata.name` 一致**（均为 `image-trace`）：LangBot 的安装弹窗会按 `owner/repo` 请求插件权限接口，名称不一致会 404，弹窗只显示「需要确认插件权限」和一个无效的「重试」按钮。插件安装身份为 `diyushuang/image-trace`，与早期版本一致，覆盖安装/升级不会重置配置和已确认的权限。
+仓库地址：`https://github.com/diyushuang/image-trace`。**请使用 GitHub Release 里的 `.lbpkg` 安装包安装，不要选 `main` 分支**：LangBot 4.12.x 的分支安装会把分支名拼进安装任务（`diyushuang/image-trace@main`），安装完成后的「需要确认插件权限」弹窗会拿 `diyushuang/image-trace@main` 去请求权限接口，而后端只认插件真实身份 `diyushuang/image-trace`，返回 404 后面板只剩一个永远无效的「重试」按钮——这就是「需要确认插件权限 重试」的根因。Release 安装的任务名是 `diyushuang/image-trace`（与 `manifest.yaml` 的 `metadata.name` 一致），权限面板能正常加载并授权。插件安装身份为 `diyushuang/image-trace`，与早期版本一致，覆盖安装/升级不会重置配置和已确认的权限。
 
-1. 在 LangBot WebUI「插件 → 添加插件 → GitHub」中填入 `https://github.com/diyushuang/image-trace`（或 `diyushuang/image-trace`），选择 `main` 分支，提交安装；
-2. 等待任务完成。**首次安装**时插件在 LangBot 中一律先停用并等待权限确认（GitHub 安装不支持自动确认，只有市场安装/初始化向导的 `auto_confirm_permissions` 可以一步确认）；已有 `diyushuang/image-trace` 安装的升级会保留启用状态与配置；
-3. 首次安装的弹窗会显示「需要确认插件权限」并内嵌「插件权限」面板。本插件声明为空权限（`permissions: {capabilities: [], workspace_operations: []}`），无需勾选，直接点击面板右上角的「授权」→ 确认即可；如果面板仍显示「重试」，请刷新页面后到「插件 → 图片溯源 → 插件权限」中点击「授权」；
-4. 授权后插件自动启动。再到目标机器人的「事件路由 → 插件」中启用本插件（启用后事件监听器才会收到消息）；
-5. 在聊天中发送 `/溯源帮助` 验证。
+1. 在 LangBot WebUI「插件 → 添加插件 → GitHub」中填入 `https://github.com/diyushuang/image-trace`（不要粘贴带 `/tree/main` 的地址），等待加载后停留在 **Release** 标签页；
+2. 选择最新 Release（如 `v1.0.7`）和其中的 `diyushuang-image-trace-1.0.7.lbpkg` 资产，提交安装；
+3. 等待任务完成。**首次安装**时插件在 LangBot 中一律先停用并等待权限确认（GitHub 安装不支持自动确认，只有市场安装/初始化向导的 `auto_confirm_permissions` 可以一步确认）；本插件声明为空权限（`permissions: {capabilities: [], workspace_operations: []}`），弹窗里无需勾选，直接点击「授权」→ 确认即可，插件随后自动启动；已有 `diyushuang/image-trace` 安装的升级会保留启用状态与配置；
+4. 若已经用 `main` 分支装过并卡在「重试」：直接关掉安装弹窗，到「插件 → 图片溯源 → 插件权限」中点击「授权」（这里用的是正确的插件身份），或改用 Release 重新安装/升级；
+5. 到目标机器人的「事件路由 → 插件」中启用本插件（启用后事件监听器才会收到消息），在聊天中发送 `/溯源帮助` 验证。
 
 > 手动上传 `lbp build` 生成的 `.lbpkg` 包流程相同。如果之前装过其他名字的残留安装（如 `diyushuang/langbot_plugin_image_trace` 或 `diyushuang/langbot-image-trace`），请先在插件列表删除，避免同一插件出现多个安装条目。
 
@@ -78,7 +78,7 @@
 | --- | --- | --- |
 | 消息入口 | `@filter.command` / `@filter.llm_tool` | `EventListener` 监听 `PersonMessageReceived` / `GroupMessageReceived`，自行解析指令并 `prevent_default()`；`Tool` 组件提供 `sendRandomMedia` |
 | 图片回传 | OneBot 原生直发 / QQ 官方上传接管 / 标准消息链 | 统一走 LangBot 消息链（`event_context.reply` / `plugin.send_message`） |
-| 投递通道 | `delivery_napcat_mode` / `delivery_qq_mode` 双平台 | 仅使用 `delivery_napcat_*` 一组配置：`auto`/`bytes` 本地压缩后以 base64 字节发送，`url`/`url-scaled` 发送直链，`native` 原样交给适配器；QQ 官方专属上传通道不再需要 |
+| 投递通道 | `delivery_napcat_mode` / `delivery_qq_mode` 双平台 | 仅使用 `delivery_napcat_*` 一组配置：`auto`/`bytes` 本地压缩后以 base64 字节发送，`url`/`url-scaled` 发送直链，`native` 原样交给适配器；识别为 QQ 官方后 `auto` 优先公网直链 URL 上传（避开 850027 上传超时），失败再回退本地字节链与小图重压 |
 | 本地文件 | 交给适配器读取本地路径 | 统一读成 base64 数据 URI 发送，兼容插件运行时与 Core 分进程/容器部署 |
 | AI 视觉复核 | 当前会话的 AstrBot LLM 提供商 | 配置 `basic_ai_verify_base_url` / `basic_ai_verify_model` / `basic_ai_verify_api_key`，直接请求 OpenAI 兼容 `/chat/completions`，不依赖 `models.invoke` |
 | 插件权限 | AstrBot 无此机制 | 声明空权限，避免因 `bot.message.send` / `models.invoke` 不可授予导致安装卡在权限确认 |
@@ -171,8 +171,9 @@ lbp build
 - **`/原图` 引用机器人发过的图查不到**：LangBot 适配器通常不把被引用消息 ID 传给插件，本插件会用被引用消息的配文匹配发送记录；仍失败时按文件名/缩略图/图片哈希兜底。可在配置 `image_bed` / `random_media` 后使用 `/原图 文件名` 直接按名取。
 - **AI 复核不生效**：需要同时填写 `basic_ai_verify_base_url` 与 `basic_ai_verify_model`（模型需支持图片输入），并按接口要求填写 `basic_ai_verify_api_key`。
 - **安装后提示「待确认权限」且没有授权按钮**：旧版本 LangBot 的权限确认按钮只在插件声明的权限可授予时出现；本插件 1.0.1 起声明为空权限，确认框里无需勾选任何能力，直接点「授权」即可。若仍无按钮，请确认当前账号角色为 owner / admin / developer（需要 `resource.manage`）。
+- **安装弹窗只显示「需要确认插件权限」和「重试」按钮**：这是用 `main` 分支安装触发的 LangBot 4.12.x 前端缺陷（权限面板请求 `/api/v1/plugins/diyushuang/image-trace@main/permissions` → 404）。请改用 Release 的 `.lbpkg` 安装，或关闭弹窗后到插件详情页的「插件权限」里授权，详见上文安装步骤。
 - **`/随机视频` 收到的是文件卡片**：LangBot 标准消息组件没有 Video 类型，视频以 `File` 组件发送。
-- **QQ 官方机器人报 `Failed to upload media: HTTP 400 ... 850027 富媒体文件上传超时`**：这是 QQ 富媒体上传接口明确拒绝了图片（常见于图片过大/动图或平台侧超时）。1.0.5 起会把带 HTTP 状态的平台报错误判为「明确失败」并自动兜底：优先把图片重压成小体积静态 JPEG（1024px / q70 / 400KB，动图取首帧）重试一次，再尝试直链图片；全部失败时会补发一条失败提示。1.0.6 起默认本地压缩目标体积收紧到 1MB，进一步降低首次上传超时的概率。若仍频繁超时，可在配置中调小 `delivery_napcat_max_side` / `delivery_napcat_quality`，并开启 `random_media_send_thumbnail`。
+- **QQ 官方机器人报 `Failed to upload media: HTTP 400 ... 850027 富媒体文件上传超时`**：QQ 开放平台错误码 850027 的官方说明是「发送数据超时 / 富媒体文件上传超时」，排查建议为稍后重试。LangBot 的 QQ 官方适配器只实现了 URL 上传与二进制（base64 `file_data`）直传：二进制直传官方上限 5MB，把 base64 放进 JSON 请求体上传时，体积偏大或链路较慢就会被腾讯侧判超时；URL 上传只需一次极小的 JSON 请求，由腾讯服务器下载转存，稳定得多。1.0.7 起：识别为 QQ 官方（事件带 `adapter_name`，或首次观测到该适配器独有的 `Failed to upload media` / `Failed to send rich media message` 报错后记住特征）后，`auto` 模式在图片有公网直链时优先 URL 上传（内网直连地址会按 `random_media_base_url` 换回公网源），明确失败再回退本地压缩字节链与小图重压（1024px / q70 / 400KB，动图取首帧）；未识别平台时仍先走本地压缩字节链（默认目标 1MB），遇到 850027 会先试公网直链、再小图重压，全部失败时补发失败提示。若图床只有内网地址、腾讯拉不到直链，请保证 `random_media_base_url` 填的是公网可访问域名。
 
 ## 许可证
 
