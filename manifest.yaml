@@ -4,7 +4,7 @@ metadata:
   author: diyushuang
   name: image-trace
   repository: https://github.com/diyushuang/image-trace
-  version: 1.0.5
+  version: 1.0.6
   icon: assets/icon.png
   description:
     en_US: 'Trace forwarded images back to their originals in group chats: pHash +

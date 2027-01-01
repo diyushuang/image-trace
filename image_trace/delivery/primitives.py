@@ -64,9 +64,10 @@ async def prepare_delivery_blocks(
     """
     mode, max_side, quality = delivery_config
     target_bytes, use_webp = encode_options
-    # 未配置目标体积时也设一个安全上限：base64 后要低于常见平台 5MB 直传限制
+    # 未配置目标体积时也设一个安全上限：1MB 静态图上传更快，降低 QQ 官方等
+    # 平台富媒体上传超时（850027）的概率
     if not target_bytes:
-        target_bytes = 3 * 1024 * 1024
+        target_bytes = 1 * 1024 * 1024
     semaphore = asyncio.Semaphore(COMPRESS_CONCURRENCY)
 
     async def prepare_one(block: dict) -> tuple[bytes, bool] | None:

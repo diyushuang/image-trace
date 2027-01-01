@@ -172,7 +172,7 @@ lbp build
 - **AI 复核不生效**：需要同时填写 `basic_ai_verify_base_url` 与 `basic_ai_verify_model`（模型需支持图片输入），并按接口要求填写 `basic_ai_verify_api_key`。
 - **安装后提示「待确认权限」且没有授权按钮**：旧版本 LangBot 的权限确认按钮只在插件声明的权限可授予时出现；本插件 1.0.1 起声明为空权限，确认框里无需勾选任何能力，直接点「授权」即可。若仍无按钮，请确认当前账号角色为 owner / admin / developer（需要 `resource.manage`）。
 - **`/随机视频` 收到的是文件卡片**：LangBot 标准消息组件没有 Video 类型，视频以 `File` 组件发送。
-- **QQ 官方机器人报 `Failed to upload media: HTTP 400 ... 850027 富媒体文件上传超时`**：这是 QQ 富媒体上传接口明确拒绝了图片（常见于图片过大/动图或平台侧超时）。1.0.5 起会把带 HTTP 状态的平台报错误判为「明确失败」并自动兜底：优先把图片重压成小体积静态 JPEG（1024px / q70 / 400KB，动图取首帧）重试一次，再尝试直链图片；全部失败时会补发一条失败提示。若仍频繁超时，可在配置中调小 `delivery_napcat_max_side` / `delivery_napcat_quality`，并开启 `random_media_send_thumbnail`。
+- **QQ 官方机器人报 `Failed to upload media: HTTP 400 ... 850027 富媒体文件上传超时`**：这是 QQ 富媒体上传接口明确拒绝了图片（常见于图片过大/动图或平台侧超时）。1.0.5 起会把带 HTTP 状态的平台报错误判为「明确失败」并自动兜底：优先把图片重压成小体积静态 JPEG（1024px / q70 / 400KB，动图取首帧）重试一次，再尝试直链图片；全部失败时会补发一条失败提示。1.0.6 起默认本地压缩目标体积收紧到 1MB，进一步降低首次上传超时的概率。若仍频繁超时，可在配置中调小 `delivery_napcat_max_side` / `delivery_napcat_quality`，并开启 `random_media_send_thumbnail`。
 
 ## 许可证
 
