@@ -124,7 +124,10 @@ async def prepare_delivery_blocks(
             data = await host._load_delivery_bytes(block, validate=not compress)
             if data is None:
                 return None
-            if not compress or mode == "url":
+            if not compress or mode == "native":
+                # native 是「原样交给适配器」（如已合成好的签到卡片）；url 模式的
+                # 字节链只在直链失败时兜底，仍要压缩/转码（HEIF 等原样发会被
+                # QQ 官方以 850019 拒收）
                 return data, False
             result = await asyncio.to_thread(
                 prepare_image_bytes,

@@ -336,13 +336,11 @@ class TraceService:
             # 晚一个完整往返才起步。两条消息都在同一条 OneBot 连接上按顺序下发，
             # 提示先入队，正常情况下仍先到达。
             prompt_task = asyncio.create_task(self.host._send_prompt(event, header))
-        elif self.host._delivery_target(event).offbox_upload:
-            # QQ 官方机器人被动回复有次数上限（每个 msg_id 最多 5 条）：把标题
-            # 并进首张图的消息正文，少占一条回复；接管通道会按「首图 content」
-            # 原样发送，回退链也会把标题拼在同一条消息里。
-            delivery_header = header
         else:
-            yield event.plain_result(header)
+            # 统一把标题并进投递消息链：LangBot 的 QQ 官方适配器会把链里的文字与
+            # 图片拆成两条消息，若标题再单独 plain_result 会多出一条纯文本（3 条）；
+            # 并入后是「文字（标题+配文）+ 图片」两条，其它平台则仍是一条消息。
+            delivery_header = header
         try:
             async for result in self.host._yield_delivery(
                 event, delivery_header, blocks, mark_compressed=True

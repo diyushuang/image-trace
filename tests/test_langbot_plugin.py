@@ -291,7 +291,15 @@ async def test_tool_event_sends_to_session_target(tmp_path):
 
 
 class FakeDeliveryHost:
-    def __init__(self, tmp_path, *, prepared=None, offbox=False, flip_offbox_on_hint=False):
+    def __init__(
+        self,
+        tmp_path,
+        *,
+        prepared=None,
+        offbox=False,
+        flip_offbox_on_hint=False,
+        load_fails=False,
+    ):
         self.tmp_dir = str(tmp_path)
         self.prepared = prepared
         self.remembered = []
@@ -303,6 +311,8 @@ class FakeDeliveryHost:
         self.flip_offbox_on_hint = flip_offbox_on_hint
         self.qq_hint = False
         self.private_urls: set[str] = set()
+        self.load_fails = load_fails
+        self.prepare_calls = 0
 
     def _event_already_sent(self, event):
         return bool(getattr(event, "_image_trace_sent", False))
@@ -357,11 +367,14 @@ class FakeDeliveryHost:
         return urls, evidences
 
     async def _prepare_delivery_blocks(self, image_blocks, *, compress):
+        self.prepare_calls += 1
         if self.prepared is None:
             return None
         return list(self.prepared)
 
     async def _load_delivery_bytes(self, block, *, validate=False):
+        if self.load_fails:
+            return None
         return make_png((40, 160, 80), (320, 240))
 
     def _mark_compressed_captions(self, blocks, evidences):
@@ -587,6 +600,76 @@ async def test_delivery_qq_timeout_hint_switches_to_url_fallback(tmp_path):
     assert len(second) == 1
     assert isinstance(second[0], segments.Image)
     assert second[0].url == "https://img.example.com/file/a.jpg"
+
+
+@pytest.mark.asyncio
+async def test_delivery_format_unsupported_850019_converts_to_small_jpeg(tmp_path):
+    # QQ 官方 850019（如 HEIF 伪装成 .jpeg）：跳过原样字节链，直接转静态 JPEG 重试
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    host.delivery_config = ("url", 1920, 85, "query")
+    event = FakeDeliveryEvent(
+        fail_times=1,
+        fail_exc=RuntimeError(
+            'Failed to upload media: HTTP 400 {"message":"富媒体文件格式不支持",'
+            '"code":850019,"err_code":40034002}'
+        ),
+    )
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://example.com/a.png"}])
+    assert len(event.replies) == 2
+    assert host.prepare_calls == 0
+    second = event.replies[1]
+    assert len(second) == 1
+    assert isinstance(second[0], segments.Image) and second[0].data
+    from image_trace.image_delivery import sniff_image_format
+
+    assert sniff_image_format(second[0].data) == "JPEG"
+
+
+@pytest.mark.asyncio
+async def test_delivery_format_unsupported_failure_notice(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=None, load_fails=True)
+    host.delivery_config = ("url", 1920, 85, "query")
+    event = FakeDeliveryEvent(
+        fail_times=1,
+        fail_exc=RuntimeError(
+            'Failed to upload media: HTTP 400 {"message":"富媒体文件格式不支持",'
+            '"code":850019,"err_code":40034002}'
+        ),
+    )
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://example.com/a.png"}])
+    assert len(event.replies) == 2
+    assert "不支持该图片格式" in event.replies[1][0].text
+
+
+@pytest.mark.asyncio
+async def test_prepare_delivery_blocks_compresses_in_url_mode(tmp_path):
+    # url 模式的字节链是直链失败后的兜底，仍要压缩/转码（不能原样回传 HEIF 等）
+    from image_trace.delivery.primitives import prepare_delivery_blocks
+    from image_trace.image_delivery import sniff_image_format
+
+    noise = PILImage.effect_noise((400, 400), 120).convert("RGB")
+    buf = io.BytesIO()
+    noise.save(buf, format="PNG")
+    big_png = buf.getvalue()
+    assert len(big_png) > 200 * 1024
+
+    class Host:
+        async def _load_delivery_bytes(self, block, *, validate=True):
+            return big_png
+
+    result = await prepare_delivery_blocks(
+        Host(),
+        [{"url": "https://example.com/big.png"}],
+        compress=True,
+        delivery_config=("url", 1920, 85),
+        encode_options=(0, False),
+    )
+    assert result is not None
+    data, compressed = result[0]
+    assert compressed is True
+    assert sniff_image_format(data) == "JPEG"
 
 
 def test_public_media_url_swaps_lan_origin_and_rejects_private(tmp_path):

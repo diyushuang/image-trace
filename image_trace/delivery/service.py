@@ -12,11 +12,12 @@
 不再有 OneBot 原生直发与 QQ 官方上传接管通道；通道配置中的
 `auto` / `bytes` 走本地压缩字节链，`url` / `url-scaled` / `native` 走直链链。
 
-QQ 官方机器人（媒体经腾讯服务器转存）常见 `HTTP 400 850027 富媒体文件上传超时`
-（官方文档错误码 850027 = 发送数据超时，建议稍后重试）：这是平台明确拒绝，
-但错误文案里带「超时」二字，不能被误判为结果未知。确认明确失败后会按
-平台特征换通道：有公网直链时优先 URL 上传（请求体极小、腾讯侧下载转存），
-否则依次尝试小图重压（1024px / q70 / 400KB，动图取首帧）与直链兜底。
+QQ 官方机器人（媒体经腾讯服务器转存）常见两类明确失败：
+- `HTTP 400 850027 富媒体文件上传超时`（发送数据超时，建议稍后重试）：错误文案
+  里带「超时」二字，不能被误判为结果未知；有公网直链时优先 URL 上传（请求体
+  极小、腾讯侧下载转存），否则依次尝试小图重压与直链兜底。
+- `HTTP 400 850019 富媒体文件格式不支持`（如 HEIF/动图等）：原样 URL/字节发送
+  都会被拒，直接转静态 JPEG（1024px / q70 / 400KB，动图取首帧）重试。
 """
 
 from __future__ import annotations
@@ -70,8 +71,15 @@ _UPLOAD_TIMEOUT_MARKERS = (
     "850027",
     "40034003",
     "上传超时",
-    "failed to upload media",
     "upload timeout",
+)
+# 平台明确表示不支持该图片格式（QQ 官方 850019 / err_code 40034002）
+_FORMAT_UNSUPPORTED_MARKERS = (
+    "850019",
+    "40034002",
+    "格式不支持",
+    "unsupported format",
+    "unsupported image format",
 )
 # LangBot 的 QQ 官方富媒体接口独有报错文案（qq_official_api/api.py）
 _QQ_OFFICIAL_ERROR_MARKERS = (
@@ -104,6 +112,13 @@ def _is_upload_timeout(exc: BaseException | None) -> bool:
         return False
     text = str(exc).lower()
     return any(marker in text for marker in _UPLOAD_TIMEOUT_MARKERS)
+
+
+def _is_format_unsupported(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    text = str(exc).lower()
+    return any(marker in text for marker in _FORMAT_UNSUPPORTED_MARKERS)
 
 
 def _is_qq_official_error(exc: BaseException | None) -> bool:
@@ -229,7 +244,9 @@ class DeliveryService:
 
     async def _notify_failure(self, event, exc: Exception | None) -> None:
         """所有兜底都失败后补一条简短失败提示（不重复配文，只报原因）。"""
-        if _is_upload_timeout(exc):
+        if _is_format_unsupported(exc):
+            text = "⚠️ 图片发送失败：平台不支持该图片格式，自动转 JPEG 重试仍未成功，请稍后再试"
+        elif _is_upload_timeout(exc):
             text = "⚠️ 图片发送失败：平台富媒体上传超时，已自动压缩重试仍未成功，请稍后再试"
         else:
             text = "⚠️ 图片发送失败：平台拒绝了图片消息，请查看机器人日志"
@@ -467,6 +484,14 @@ class DeliveryService:
                 if not allow_local_fallback:
                     await self._notify_failure(event, exc)
                     return
+                if _is_format_unsupported(exc):
+                    # 平台不支持该图片格式（QQ 官方 850019，如 HEIF/动图）：字节链
+                    # 原样发送同样会被拒，直接转静态 JPEG 重试
+                    outcome, exc3 = await send_small_bytes_chain()
+                    if outcome is not None and outcome is not SendOutcome.FAILED:
+                        return
+                    await self._notify_failure(event, exc3 or exc)
+                    return
                 outcome, exc2 = await send_bytes_chain(include_text=False)
                 if outcome is not None and outcome is not SendOutcome.FAILED:
                     return
@@ -486,6 +511,12 @@ class DeliveryService:
                     )
                     if outcome is not None and outcome is not SendOutcome.FAILED:
                         return
+                    if _is_format_unsupported(exc):
+                        outcome, exc3 = await send_small_bytes_chain()
+                        if outcome is not None and outcome is not SendOutcome.FAILED:
+                            return
+                        await self._notify_failure(event, exc3 or exc)
+                        return
                     outcome, exc2 = await send_bytes_chain(include_text=False)
                     if outcome is not None and outcome is not SendOutcome.FAILED:
                         return
@@ -498,6 +529,14 @@ class DeliveryService:
                 outcome, exc = await send_bytes_chain(include_text=True)
                 if outcome is not None:
                     if outcome is not SendOutcome.FAILED:
+                        return
+                    # 平台不支持该图片格式（QQ 官方 850019）：原样字节与直链都会被
+                    # 拒，直接转静态 JPEG 重试
+                    if _is_format_unsupported(exc):
+                        outcome2, exc2 = await send_small_bytes_chain()
+                        if outcome2 is not None and outcome2 is not SendOutcome.FAILED:
+                            return
+                        await self._notify_failure(event, exc2 or exc)
                         return
                     # 字节链明确失败：QQ 官方上传超时（850027）时请求体越小越容易
                     # 过——先试一次公网直链（若可用），再小图重压；其它失败先换直链。
@@ -547,6 +586,12 @@ class DeliveryService:
                 return
             if outcome is SendOutcome.FAILED and allow_local_fallback:
                 # URL 链明确失败（如平台拉不到图床直链）：再尝试本地压缩字节链
+                if _is_format_unsupported(exc):
+                    outcome3, exc3 = await send_small_bytes_chain()
+                    if outcome3 is not None and outcome3 is not SendOutcome.FAILED:
+                        return
+                    await self._notify_failure(event, exc3 or exc)
+                    return
                 outcome2, exc2 = await send_bytes_chain(include_text=False)
                 if outcome2 is not None and outcome2 is not SendOutcome.FAILED:
                     return
