@@ -414,6 +414,40 @@ async def test_delivery_compressed_caption_only_with_evidence(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_delivery_platform_http_error_falls_back_to_image_only_url_chain(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    event = FakeDeliveryEvent(
+        fail_times=1,
+        fail_exc=RuntimeError("Failed to send rich media message: HTTP 400 bad request"),
+    )
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://example.com/a.png"}])
+    assert len(event.replies) == 2
+    first, second = event.replies
+    assert isinstance(first[0], segments.Plain)
+    assert isinstance(first[-1], segments.Image) and first[-1].data
+    # 回退链只补发图片，避免配文重复
+    assert len(second) == 1
+    assert isinstance(second[0], segments.Image) and second[0].url == "https://example.com/a.png"
+
+
+@pytest.mark.asyncio
+async def test_delivery_url_mode_failure_falls_back_to_local_bytes(tmp_path):
+    host = FakeDeliveryHost(tmp_path, prepared=[(make_png(), False)])
+    host.delivery_config = ("url", 1920, 85, "query")
+    event = FakeDeliveryEvent(
+        fail_times=1,
+        fail_exc=RuntimeError("Failed to upload media: HTTP 400 bad request"),
+    )
+    service = DeliveryService(host, host._delivery_config)
+    await service.deliver(event, "标题", [{"url": "https://example.com/a.png"}])
+    assert len(event.replies) == 2
+    second = event.replies[1]
+    assert len(second) == 1
+    assert isinstance(second[0], segments.Image) and second[0].data
+
+
+@pytest.mark.asyncio
 async def test_delivery_cleans_owned_temp_files(tmp_path):
     tmp_file = tmp_path / "owned.jpg"
     tmp_file.write_bytes(make_png())
@@ -496,6 +530,34 @@ async def test_event_listener_component_dispatches_and_prevents_default(tmp_path
     assert ctx.prevented is True
     assert "已登记原图 #1" in str(ctx.replies[-1])
     await core.terminate()
+
+
+@pytest.mark.asyncio
+async def test_plugin_rebuilds_core_when_config_appears_later(tmp_path, monkeypatch):
+    from main import ImageTracePlugin
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    class LateConfigPlugin(ImageTracePlugin):
+        def __init__(self):
+            super().__init__()
+            self.flat = {}
+
+        def get_config(self):
+            return dict(self.flat)
+
+    plugin = LateConfigPlugin()
+    plugin.flat = {}
+    await plugin.initialize()
+    first = plugin.core
+    assert first is not None
+    assert first.config == {}
+    plugin.flat = {"basic_data_dir": str(tmp_path), "basic_search_engine": "hash"}
+    second = await plugin.get_core()
+    assert second is not first
+    assert second.config["basic"]["search_engine"] == "hash"
+    await second.terminate()
 
 
 @pytest.mark.asyncio

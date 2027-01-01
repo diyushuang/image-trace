@@ -19,7 +19,11 @@ class SendRandomMedia(Tool):
         query_id: int,
     ) -> str:
         plugin = self.plugin
-        core = getattr(plugin, "core", None)
+        getter = getattr(plugin, "get_core", None)
+        if callable(getter):
+            core = await getter()
+        else:
+            core = getattr(plugin, "core", None)
         if core is None:
             return "图片溯源插件尚未初始化"
         bot_uuid = str(getattr(session, "bot_uuid", "") or "")

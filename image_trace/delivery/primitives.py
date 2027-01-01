@@ -21,6 +21,9 @@ from ..image_delivery import (
 )
 from ..log import logger
 
+# 本地字节直传的安全上限：base64 编码后约 4.7MB，低于 QQ 官方 5MB 限制
+MAX_LOCAL_SEND_BYTES = 3.5 * 1024 * 1024
+
 
 def mention_prefix(host, event) -> list:
     """回传链开头的 @ 前缀；LangBot 统一不加 @，保持配文干净。"""
@@ -61,6 +64,9 @@ async def prepare_delivery_blocks(
     """
     mode, max_side, quality = delivery_config
     target_bytes, use_webp = encode_options
+    # 未配置目标体积时也设一个安全上限：base64 后要低于常见平台 5MB 直传限制
+    if not target_bytes:
+        target_bytes = 3 * 1024 * 1024
     semaphore = asyncio.Semaphore(COMPRESS_CONCURRENCY)
 
     async def prepare_one(block: dict) -> tuple[bytes, bool] | None:
@@ -79,6 +85,11 @@ async def prepare_delivery_blocks(
                 use_webp=use_webp,
             )
             if result is not None:
+                if len(result[0]) > MAX_LOCAL_SEND_BYTES and block.get("url"):
+                    logger.warning(
+                        f"图片压缩后仍有 {len(result[0]) / 1024 / 1024:.1f}MB，超过本地直传安全上限，改用 URL 发送"
+                    )
+                    return None
                 return result
             if await asyncio.to_thread(image_bytes_ok, data):
                 # 压缩失败但图片本身可用（格式不支持重编码等）：回退原字节

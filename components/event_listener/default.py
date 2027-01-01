@@ -19,7 +19,16 @@ class ImageTraceEventListener(EventListener):
         @self.handler(events.GroupMessageReceived)
         async def on_message(event_context: context.EventContext):
             plugin = self.plugin
-            core = getattr(plugin, "core", None)
+            core = None
+            try:
+                getter = getattr(plugin, "get_core", None)
+                if callable(getter):
+                    core = await getter()
+                else:
+                    core = getattr(plugin, "core", None)
+            except Exception as exc:
+                logger.error(f"初始化插件核心失败: {exc}", exc_info=True)
+                return
             if core is None:
                 return
             event = None
